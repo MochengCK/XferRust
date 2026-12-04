@@ -38,6 +38,61 @@ impl ParsedList {
     }
 }
 
+/// 不参与拦截的 IPv4 段：回环、私网、链路本地、CGNAT、组播与保留段。
+///
+/// 公开列表常夹带这些命名块（IANA 的 Loopback / Link Local / Bogon），
+/// 但按原样生效只会误封同机、局域网与内网 peer —— 与局域网直传冲突，
+/// 对真正的吸血客户端也毫无作用，因此在解析阶段就剔除。
+const RESERVED_V4: [(u128, u128); 10] = [
+    (0x0000_0000, 0x00FF_FFFF), // 0.0.0.0/8
+    (0x0A00_0000, 0x0AFF_FFFF), // 10.0.0.0/8
+    (0x6440_0000, 0x647F_FFFF), // 100.64.0.0/10（CGNAT）
+    (0x7F00_0000, 0x7FFF_FFFF), // 127.0.0.0/8
+    (0xA9FE_0000, 0xA9FE_FFFF), // 169.254.0.0/16
+    (0xAC10_0000, 0xAC1F_FFFF), // 172.16.0.0/12
+    (0xC000_0000, 0xC000_00FF), // 192.0.0.0/24
+    (0xC0A8_0000, 0xC0A8_FFFF), // 192.168.0.0/16
+    (0xC612_0000, 0xC613_FFFF), // 198.18.0.0/15
+    (0xE000_0000, 0xFFFF_FFFF), // 224.0.0.0/4 组播 + 240.0.0.0/4 保留
+];
+
+/// 不参与拦截的 IPv6 段（与 [`RESERVED_V4`] 同义）。
+const RESERVED_V6: [(u128, u128); 4] = [
+    (0, 1),                                         // :: 与 ::1
+    (0xfc00_0000_0000_0000_0000_0000_0000_0000, 0xfdff_ffff_ffff_ffff_ffff_ffff_ffff_ffff), // fc00::/7
+    (0xfe80_0000_0000_0000_0000_0000_0000_0000, 0xfebf_ffff_ffff_ffff_ffff_ffff_ffff_ffff), // fe80::/10
+    (0xff00_0000_0000_0000_0000_0000_0000_0000, 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff), // ff00::/8
+];
+
+/// 从闭区间里挖掉保留段，返回剩余的公网子区间。
+fn subtract_reserved<const N: usize>(
+    start: u128,
+    end: u128,
+    reserved: &[(u128, u128); N],
+) -> Vec<(u128, u128)> {
+    let mut parts = vec![(start, end)];
+    for &(rs, re) in reserved.iter() {
+        let mut next = Vec::with_capacity(parts.len() + 1);
+        for (s, e) in parts {
+            if re < s || rs > e {
+                next.push((s, e));
+                continue;
+            }
+            if s < rs {
+                next.push((s, rs - 1));
+            }
+            if e > re {
+                next.push((re + 1, e));
+            }
+        }
+        parts = next;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
 /// 解析一份订阅文本。
 pub fn parse_blocklist(text: &str) -> ParsedList {
     let mut out = ParsedList::default();
@@ -55,18 +110,28 @@ pub fn parse_blocklist(text: &str) -> ParsedList {
                 for (start, end) in parsed {
                     match (start, end) {
                         (IpAddr::V4(a), IpAddr::V4(b)) => {
-                            out.v4.push((u32::from(a), u32::from(b)));
+                            for (s, e) in subtract_reserved(
+                                u128::from(u32::from(a)),
+                                u128::from(u32::from(b)),
+                                &RESERVED_V4,
+                            ) {
+                                out.v4.push((s as u32, e as u32));
+                                out.entries += 1;
+                            }
                         }
                         (IpAddr::V6(a), IpAddr::V6(b)) => {
-                            out.v6.push((u128::from(a), u128::from(b)));
+                            for (s, e) in subtract_reserved(
+                                u128::from(a),
+                                u128::from(b),
+                                &RESERVED_V6,
+                            ) {
+                                out.v6.push((s, e));
+                                out.entries += 1;
+                            }
                         }
                         // 混合族（v4 起点 + v6 终点）不合法
-                        _ => {
-                            out.bad_lines += 1;
-                            continue;
-                        }
+                        _ => out.bad_lines += 1,
                     }
-                    out.entries += 1;
                 }
             }
             None => out.bad_lines += 1,
@@ -294,9 +359,9 @@ mod tests {
                     // another\n\
                     \n\
                     1.2.3.4\n\
-                    10.0.0.0/24\n\
-                    192.168.1.10 - 192.168.1.20\n\
-                    001.002.003.000 - 001.002.003.255 , 000 , bad\n\
+                    203.0.113.0/24\n\
+                    198.51.100.10 - 198.51.100.20\n\
+                    005.006.007.000 - 005.006.007.255 , 000 , bad\n\
                     Microsoft:4.4.4.0-4.4.4.255\n\
                     garbage line\n";
         let parsed = parse_blocklist(text);
@@ -304,22 +369,63 @@ mod tests {
         assert_eq!(parsed.bad_lines, 1);
         let set = merge_lists(&[parsed]);
         assert!(set.contains(&"1.2.3.4".parse().unwrap()));
-        assert!(set.contains(&"10.0.0.255".parse().unwrap()));
-        assert!(!set.contains(&"10.0.1.0".parse().unwrap()));
-        assert!(set.contains(&"192.168.1.15".parse().unwrap()));
-        assert!(set.contains(&"1.2.3.200".parse().unwrap()));
+        assert!(set.contains(&"203.0.113.255".parse().unwrap()));
+        assert!(!set.contains(&"203.0.114.0".parse().unwrap()));
+        assert!(set.contains(&"198.51.100.15".parse().unwrap()));
+        assert!(set.contains(&"5.6.7.200".parse().unwrap()));
         assert!(set.contains(&"4.4.4.1".parse().unwrap()));
     }
 
     #[test]
+    fn drops_reserved_and_private_ranges() {
+        let text = "127.0.0.1\n\
+                    10.0.0.0/8\n\
+                    172.16.5.0/24\n\
+                    192.168.0.0/16\n\
+                    169.254.1.0\n\
+                    ::1\n\
+                    fe80::/10\n\
+                    8.8.8.8\n";
+        let parsed = parse_blocklist(text);
+        // 只有 8.8.8.8 是可拦截的公网地址
+        assert_eq!(parsed.entries, 1);
+        let set = merge_lists(&[parsed]);
+        assert!(set.contains(&"8.8.8.8".parse().unwrap()));
+        for blocked in ["127.0.0.1", "10.1.2.3", "172.16.5.5", "192.168.1.1", "169.254.1.1"] {
+            assert!(
+                !set.contains(&blocked.parse().unwrap()),
+                "{blocked} 属保留段，不应进入拦截集合"
+            );
+        }
+        assert!(!set.contains(&"::1".parse().unwrap()));
+        assert!(!set.contains(&"fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn splits_public_range_around_reserved_block() {
+        // 大段区间中间夹着 10/8、100.64/10、127/8：应被切开，其余仍生效
+        let parsed = parse_blocklist("1.0.0.0 - 130.255.255.255\n");
+        assert!(parsed.entries > 1, "跨越保留段的区间应被切开");
+        let set = merge_lists(&[parsed]);
+        assert!(set.contains(&"1.1.1.1".parse().unwrap()));
+        assert!(set.contains(&"9.255.255.255".parse().unwrap()));
+        assert!(!set.contains(&"10.0.0.1".parse().unwrap()), "10/8 必须被挖掉");
+        assert!(!set.contains(&"100.64.0.1".parse().unwrap()), "CGNAT 必须被挖掉");
+        assert!(!set.contains(&"127.0.0.1".parse().unwrap()), "127/8 必须被挖掉");
+        assert!(set.contains(&"126.255.255.255".parse().unwrap()));
+        assert!(set.contains(&"130.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
     fn merges_adjacent_ranges_across_lines() {
-        let parsed = parse_blocklist("10.0.0.0/25\n10.0.0.128/25\n");
+        // 用公网段验证相邻合并（10/8 会被保留段过滤掉，不能再用）
+        let parsed = parse_blocklist("2001:db8:1::/64\n2001:db8:1:1::/64\n");
         assert_eq!(parsed.entries, 2);
         let set = merge_lists(&[parsed]);
         // 相邻两段合并成一段
         assert_eq!(set.len(), 1);
-        assert!(set.contains(&"10.0.0.127".parse().unwrap()));
-        assert!(set.contains(&"10.0.0.128".parse().unwrap()));
+        assert!(set.contains(&"2001:db8:1::5".parse().unwrap()));
+        assert!(set.contains(&"2001:db8:1:1::1".parse().unwrap()));
     }
 
     #[test]

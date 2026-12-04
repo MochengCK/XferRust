@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -18,6 +19,15 @@ use tokio::net::{TcpListener, TcpStream};
 use xfer_bencode::{bytes, dict, encode, int, parse_torrent};
 use xfer_bt::message::{encode_handshake, Message, PeerReader};
 use xfer_engine::TaskManager;
+
+/// 测试专用：关掉反吸血自动联网刷新后再启动引擎。
+///
+/// 否则每次 `TaskManager::start` 都会在后台拉一份几十 MB 的订阅列表，
+/// 让本来只依赖本机 tracker 的测试多出一条外网依赖。
+fn test_manager(dir: PathBuf, concurrent: usize) -> Arc<TaskManager> {
+    std::env::set_var("XFER_ANTILEECH_OFFLINE", "1");
+    TaskManager::start(dir, concurrent)
+}
 use xfer_rpc::Router as RpcRouter;
 use xfer_types::{InfoHash, PeerId};
 
@@ -208,7 +218,7 @@ async fn native_task_add_torrent_and_get_peers() {
         .collect();
     let (tb64, _ih) = setup_download_env(&data).await;
 
-    let mgr = TaskManager::start(dir.clone(), 2);
+    let mgr = test_manager(dir.clone(), 2);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
 
@@ -253,7 +263,7 @@ async fn compat_add_torrent_and_get_peers() {
         .collect();
     let (tb64, _ih) = setup_download_env(&data).await;
 
-    let mgr = TaskManager::start(dir.clone(), 2);
+    let mgr = test_manager(dir.clone(), 2);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
 
@@ -285,7 +295,7 @@ async fn compat_add_torrent_and_get_peers() {
 #[tokio::test]
 async fn task_add_torrent_invalid_base64_rejected() {
     let dir = std::env::temp_dir().join(format!("xfer-rpc-bt3-{}", std::process::id()));
-    let mgr = TaskManager::start(dir.clone(), 2);
+    let mgr = test_manager(dir.clone(), 2);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
     let resp = router
@@ -313,7 +323,7 @@ async fn task_add_passthrough_bt_file_selection() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mgr = TaskManager::start(dir.clone(), 2);
+    let mgr = test_manager(dir.clone(), 2);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
     let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=sel-test";
@@ -375,7 +385,7 @@ async fn native_set_playhead_reports_applied() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mgr = TaskManager::start(dir.clone(), 1);
+    let mgr = test_manager(dir.clone(), 1);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
 
@@ -452,7 +462,7 @@ async fn antileech_rpc_contract() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mgr = TaskManager::start(dir.clone(), 1);
+    let mgr = test_manager(dir.clone(), 1);
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
 

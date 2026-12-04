@@ -4336,6 +4336,11 @@ impl TaskManager {
 
     /// 只刷新到期的源（定时 tick 用）。
     pub async fn refresh_expired_antileech(&self) -> Result<usize, String> {
+        // 测试环境置位：自动刷新不联网（显式 bt.refreshAntiLeech 不受影响）。
+        // 否则每个集成测试启动引擎都会顺手拉一份几十 MB 的订阅列表。
+        if std::env::var_os("XFER_ANTILEECH_OFFLINE").is_some() {
+            return Ok(0);
+        }
         let now = now_unix();
         let targets: Vec<(String, String)> = {
             let inner = self.inner.lock().unwrap();

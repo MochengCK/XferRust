@@ -105,7 +105,8 @@ async fn configure(manager: &TaskManager, urls: &[&str]) {
 async fn refresh_merges_plain_and_gzip_sources() {
     let dir = temp_dir("merge");
     let srv = start_server().await;
-    srv.set(b"10.0.0.0/24\n192.168.1.1\n");
+    // 公网地址：私网/回环在解析阶段会被剔除，不能用作计数夹具
+    srv.set(b"203.0.113.0/24\n8.8.8.8\n");
 
     // 第二个源用同一服务但内容换成 gzip：验证魔数解压路径
     let gz_url = format!("{}/list", srv.base);
@@ -140,7 +141,8 @@ async fn refresh_merges_plain_and_gzip_sources() {
 async fn failing_source_does_not_break_good_one() {
     let dir = temp_dir("isolate");
     let srv = start_server().await;
-    srv.set(b"10.0.0.0/24\n192.168.1.1\n");
+    // 公网地址：私网/回环在解析阶段会被剔除，不能用作计数夹具
+    srv.set(b"203.0.113.0/24\n8.8.8.8\n");
 
     let manager = TaskManager::start_with_session(None, None, write_session(&dir));
     configure(&manager, &[srv.url().as_str(), srv.bad_url().as_str()]).await;
@@ -167,7 +169,8 @@ async fn failing_source_does_not_break_good_one() {
 async fn toggle_off_clears_snapshot_and_toggle_on_restores_from_cache() {
     let dir = temp_dir("toggle");
     let srv = start_server().await;
-    srv.set(b"10.0.0.0/24\n192.168.1.1\n");
+    // 公网地址：私网/回环在解析阶段会被剔除，不能用作计数夹具
+    srv.set(b"203.0.113.0/24\n8.8.8.8\n");
 
     let manager = TaskManager::start_with_session(None, None, write_session(&dir));
     configure(&manager, &[srv.url().as_str()]).await;
@@ -196,7 +199,8 @@ async fn toggle_off_clears_snapshot_and_toggle_on_restores_from_cache() {
 async fn restart_works_offline_from_cache() {
     let dir = temp_dir("offline");
     let srv = start_server().await;
-    srv.set(b"10.0.0.0/24\n192.168.1.1\n");
+    // 公网地址：私网/回环在解析阶段会被剔除，不能用作计数夹具
+    srv.set(b"203.0.113.0/24\n8.8.8.8\n");
     let url = srv.url();
 
     let session = write_session(&dir);

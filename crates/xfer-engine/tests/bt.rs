@@ -23,10 +23,26 @@ use xfer_types::{InfoHash, PeerId};
 const PIECE_LEN: usize = 64 * 1024;
 
 fn init_tracing() {
+    // 测试不联网拉反吸血订阅：否则每次启动引擎都会顺带下载几十 MB 列表
+    std::env::set_var("XFER_ANTILEECH_OFFLINE", "1");
     let _ = tracing_subscriber::fmt()
         .with_env_filter("xfer_bt=debug,xfer_engine=info,warn")
         .with_test_writer()
         .try_init();
+}
+
+/// 每次运行唯一的盐，混进种子内容。
+///
+/// 固定内容 → 固定 infohash → 引擎通过 DHT 进入公网 swarm，连到别人机器上
+/// 同一测试种子的对端（对端没有数据，任务永远下不完）。加盐后每次运行都是
+/// 独立 infohash，测试只可能看到本机 tracker 返回的本地 seed。
+fn run_salt() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (nanos ^ std::process::id()) as u8
 }
 
 fn sha1_of(b: &[u8]) -> [u8; 20] {
@@ -169,8 +185,9 @@ async fn add_torrent_downloads_and_completes() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
+    let salt = run_salt();
     let data: Vec<u8> = (0..(3 * PIECE_LEN + 777))
-        .map(|i| (i.wrapping_mul(73) % 239) as u8)
+        .map(|i| ((i.wrapping_mul(73) % 239) as u8) ^ salt)
         .collect();
     init_tracing();
 
@@ -278,8 +295,9 @@ async fn single_entry_multi_file_torrent_uses_named_dir() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
+    let salt = run_salt();
     let data: Vec<u8> = (0..(2 * PIECE_LEN + 31))
-        .map(|i| (i.wrapping_mul(97) % 251) as u8)
+        .map(|i| ((i.wrapping_mul(97) % 251) as u8) ^ salt)
         .collect();
     init_tracing();
 
@@ -484,8 +502,9 @@ async fn pause_then_unpause_resumes_from_ctrl_file() {
     init_tracing();
 
     const N: usize = 8;
+    let salt = run_salt();
     let data: Vec<u8> = (0..(N * PIECE_LEN))
-        .map(|i| (i.wrapping_mul(73) % 239) as u8)
+        .map(|i| ((i.wrapping_mul(73) % 239) as u8) ^ salt)
         .collect();
 
     let (taddr, seed_ref) = start_tracker().await;
@@ -788,10 +807,11 @@ async fn magnet_select_flow_pauses_then_completes() {
     const L0: usize = PIECE_LEN;
     const L1: usize = PIECE_LEN + 1;
     const L2: usize = PIECE_LEN;
+    let salt = run_salt();
     let file_data: Vec<Vec<u8>> = vec![
-        (0..L0).map(|i| (i % 97) as u8).collect(),
-        (0..L1).map(|i| (i % 251) as u8).collect(),
-        (0..L2).map(|i| (i % 89) as u8).collect(),
+        (0..L0).map(|i| ((i % 97) as u8) ^ salt).collect(),
+        (0..L1).map(|i| ((i % 251) as u8) ^ salt).collect(),
+        (0..L2).map(|i| ((i % 89) as u8) ^ salt).collect(),
     ];
     let data: Vec<u8> = file_data.concat();
     let pieces: Vec<u8> = data.chunks(PIECE_LEN).flat_map(sha1_of).collect();
@@ -928,10 +948,11 @@ async fn change_option_select_file_applies_and_reports() {
     const L0: usize = PIECE_LEN;
     const L1: usize = PIECE_LEN + 1;
     const L2: usize = PIECE_LEN;
+    let salt = run_salt();
     let file_data: Vec<Vec<u8>> = vec![
-        (0..L0).map(|i| (i % 97) as u8).collect(),
-        (0..L1).map(|i| (i % 251) as u8).collect(),
-        (0..L2).map(|i| (i % 89) as u8).collect(),
+        (0..L0).map(|i| ((i % 97) as u8) ^ salt).collect(),
+        (0..L1).map(|i| ((i % 251) as u8) ^ salt).collect(),
+        (0..L2).map(|i| ((i % 89) as u8) ^ salt).collect(),
     ];
     let data: Vec<u8> = file_data.concat();
     let pieces: Vec<u8> = data.chunks(PIECE_LEN).flat_map(sha1_of).collect();
