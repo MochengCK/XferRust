@@ -36,6 +36,7 @@ use xfer_storage::{
 use xfer_transport::{UtpManager, UtpManagerHandle, UtpStream};
 use xfer_types::{InfoHash, PeerId, ENGINE_NAME, ENGINE_VERSION};
 
+use crate::antileech::AntiLeechSnapshot;
 use crate::message::{
     encode_handshake, request_blocks, supports_dht, supports_extension, supports_fast_extension,
     Handshake, Message, PeerReader, BLOCK_SIZE,
@@ -1233,6 +1234,11 @@ pub struct TorrentEngine {
     /// 被封禁的对端 IP → 过期时刻（None = 永久）。封禁作用于
     /// 拨号、TCP/uTP 入站两条路径，封禁时立即断开该 IP 现有连接。
     banned: Mutex<HashMap<IpAddr, Option<Instant>>>,
+    /// 反吸血快照（IP 区间 + 客户端规则）。订阅刷新后整体替换（`Arc`），
+    /// 读路径只取读锁做二分/前缀匹配，不写任何状态。
+    /// **与 `banned` 分开存**：`banned_ips()` 只上报临时/永久封禁，
+    /// 不把订阅列表里的海量区间回灌给管理器。
+    antileech: RwLock<Arc<AntiLeechSnapshot>>,
     /// 续传控制文件上次写入时间（节流：片完成时最多 1s 写一次）。
     last_resume_save: Mutex<Instant>,
     /// 引擎级停机信号：暂停/取消/完成时置位，所有后台任务
@@ -1399,6 +1405,7 @@ impl TorrentEngine {
             holepunch_successes: AtomicU64::new(0),
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
+            antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
             dht: Mutex::new(None),
@@ -1477,6 +1484,7 @@ impl TorrentEngine {
             holepunch_successes: AtomicU64::new(0),
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
+            antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
             dht: Mutex::new(None),
@@ -1862,8 +1870,8 @@ impl TorrentEngine {
                         // tracker/DHT 提供的 IPv4 字面量必须是同一形态，
                         // 否则同一对端会出现 v4 / v4-mapped 两条记录
                         let addr = canonical_peer_addr(addr);
-                        if engine.is_banned(&addr.ip()) {
-                            tracing::debug!(peer = %addr, "拒绝来自封禁 IP 的入站连接");
+                        if engine.is_banned(&addr.ip()) || engine.is_antileech_blocked(&addr.ip()) {
+                            tracing::debug!(peer = %addr, "拒绝来自封禁 / 反吸血名单 IP 的入站连接");
                             continue;
                         }
                         configure_tcp_low_latency(&stream);
@@ -2015,8 +2023,8 @@ impl TorrentEngine {
             }
             let addr = stream.remote_addr();
             // 封禁名单过滤（run_peer 内亦有兜底，这里提前丢弃省去任务开销）
-            if self.is_banned(&addr.ip()) {
-                tracing::debug!(peer = %addr, "拒绝来自封禁 IP 的 uTP 入站连接");
+            if self.is_banned(&addr.ip()) || self.is_antileech_blocked(&addr.ip()) {
+                tracing::debug!(peer = %addr, "拒绝来自封禁 / 反吸血名单 IP 的 uTP 入站连接");
                 continue;
             }
             let e = self.clone();
@@ -2856,8 +2864,8 @@ impl TorrentEngine {
                 return;
             }
             let mut pending = self.pending.lock().unwrap();
-            // 封禁名单内的地址：直接移除，避免占用连接名额被反复选中
-            pending.retain(|a, _| !self.is_banned(&a.ip()));
+            // 封禁名单 / 反吸血名单内的地址：直接移除，避免占用连接名额被反复选中
+            pending.retain(|a, _| !self.is_banned(&a.ip()) && !self.is_antileech_blocked(&a.ip()));
             // 从 pending 中取 need 个（跳过不可路由/0 端口地址）
             let taken: Vec<(SocketAddr, PeerSource)> = pending
                 .iter()
@@ -3266,6 +3274,75 @@ impl TorrentEngine {
         let mut banned = self.banned.lock().unwrap();
         banned.retain(|_, e| e.map(|t| t > now).unwrap_or(true));
         banned.keys().copied().collect()
+    }
+
+    // ------------------------------------------------------------------
+    // 反吸血（订阅 IP 区间 + 客户端规则）
+    // ------------------------------------------------------------------
+
+    /// 整体替换反吸血快照，并断开命中新快照的现有 peer。
+    ///
+    /// 与 [`Self::ban_ip`] 同一语义：规则一变立即生效，不等对端重连。
+    /// 空快照 = 关闭拦截（调用方在总开关关闭时下发空快照）。
+    pub fn set_antileech(&self, snapshot: Arc<AntiLeechSnapshot>) {
+        {
+            let mut guard = self.antileech.write().unwrap();
+            *guard = snapshot.clone();
+        }
+        // 先取下 (地址, cell) 快照再逐个判定：不在持 `peers` 读锁时再去锁
+        // `cell.state`——握手/扩展消息路径会单独锁 state，嵌套锁虽然目前
+        // 不冲突，但没有必要冒锁序反转的风险。
+        let cells: Vec<(SocketAddr, Arc<PeerCell>)> = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(addr, cell)| (*addr, cell.clone()))
+            .collect();
+        let victims: Vec<Arc<PeerCell>> = cells
+            .into_iter()
+            .filter(|(addr, cell)| {
+                if snapshot.blocks_ip(&addr.ip()) {
+                    return true;
+                }
+                let st = cell.state.lock().unwrap();
+                if let Some(pid) = st.peer_id {
+                    if snapshot.blocks_peer_id(&pid.0) {
+                        return true;
+                    }
+                }
+                st.client_version
+                    .as_deref()
+                    .map(|v| snapshot.blocks_client_name(v))
+                    .unwrap_or(false)
+            })
+            .map(|(_, cell)| cell)
+            .collect();
+        let peer_count = victims.len();
+        for cell in &victims {
+            cell.kill.cancel();
+        }
+        // pending 中命中的地址一并剔除，避免继续占用连接名额
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|a, _| !snapshot.blocks_ip(&a.ip()));
+        tracing::info!(
+            ranges = snapshot.ips.len(),
+            rules = snapshot.rules.len(),
+            peers = peer_count,
+            "反吸血规则已更新"
+        );
+    }
+
+    /// IP 是否命中反吸血订阅列表。
+    pub fn is_antileech_blocked(&self, ip: &IpAddr) -> bool {
+        self.antileech.read().unwrap().blocks_ip(ip)
+    }
+
+    /// peer_id 是否命中反吸血客户端规则。
+    fn antileech_blocks_peer_id(&self, peer_id: &[u8]) -> bool {
+        self.antileech.read().unwrap().blocks_peer_id(peer_id)
     }
 
     /// 累计上传字节数（实际发出的 piece 数据）。
@@ -3894,7 +3971,7 @@ impl TorrentEngine {
         if self.peers.read().unwrap().contains_key(&target) {
             return;
         }
-        if self.is_banned(&target.ip()) {
+        if self.is_banned(&target.ip()) || self.is_antileech_blocked(&target.ip()) {
             return;
         }
         if self.shutdown.is_cancelled() {
@@ -4032,9 +4109,14 @@ impl TorrentEngine {
     {
         // 封禁名单过滤（出站拨号与 TCP/uTP 入站的统一关卡）：
         // 主动连接在此拒连，被动连接直接丢弃流（socket 随 drop 关闭）。
+        // 反吸血订阅名单与临时封禁同一关卡、分开判定（见 `antileech` 字段说明）。
         if self.is_banned(&addr.ip()) {
             tracing::debug!(peer = %addr, "拒绝来自封禁 IP 的连接");
             return Err("IP 已封禁".into());
+        }
+        if self.is_antileech_blocked(&addr.ip()) {
+            tracing::debug!(peer = %addr, "拒绝来自反吸血名单 IP 的连接");
+            return Err("IP 在反吸血订阅名单中".into());
         }
         match existing_cell {
             // 主动连接：cell 由调用方持有，收尾也由调用方执行
@@ -4215,6 +4297,12 @@ impl TorrentEngine {
             st.fast_extension = supports_fast_extension(&peer_hs.reserved);
             st.extended_messaging = supports_extension(&peer_hs.reserved);
             st.dht_enabled = supports_dht(&peer_hs.reserved);
+        }
+
+        // 反吸血：peer_id 前缀命中规则就在任何数据交换前断开。
+        if self.antileech_blocks_peer_id(&peer_hs.peer_id.0) {
+            tracing::info!(peer = %addr, "反吸血规则命中客户端（peer_id），断开");
+            return Err("客户端标识命中反吸血规则".into());
         }
 
         // 注意：tracing 字段中不能多次 lock 同一个 Mutex（参数临时值存活到语句末尾，重入死锁），
@@ -4930,7 +5018,16 @@ impl TorrentEngine {
                     if let Some(Value::Bytes(ver)) = d.get(b"v".as_slice()) {
                         let s = String::from_utf8_lossy(ver).trim().to_string();
                         if !s.is_empty() {
+                            let blocked = self.antileech.read().unwrap().blocks_client_name(&s);
                             cell.state.lock().unwrap().client_version = Some(s);
+                            // 反吸血：扩展握手自报的客户端名命中规则 → 断开
+                            if blocked {
+                                tracing::info!(
+                                    peer = %cell.addr,
+                                    "反吸血规则命中客户端（名称），断开"
+                                );
+                                cell.kill.cancel();
+                            }
                         }
                     }
                     // 解析 "m" 字典获取对端 ut_pex / ut_metadata ext_id

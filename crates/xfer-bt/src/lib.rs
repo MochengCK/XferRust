@@ -8,6 +8,7 @@
 //!
 //! M4 新增：MSE（BEP 8）与 uTP（BEP 29）传输层。
 
+pub mod antileech;
 pub mod engine;
 pub mod message;
 pub mod mse;
@@ -16,6 +17,7 @@ pub mod resume;
 pub mod scheduler;
 pub mod tracker;
 
+pub use antileech::{AntiLeechSnapshot, ClientRule, ClientRuleTarget, IpSet};
 pub use engine::{
     load_saved_torrent, preview_existing_data, torrent_has_existing_data, BtProtocol,
     EncryptionMode, ExistingDataPreview, PeerInfo, PeerSource, PeerStream, TorrentConfig,

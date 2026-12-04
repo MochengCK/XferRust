@@ -15,13 +15,13 @@ use xfer_lan::{LanConfigPatch, LanController};
 use xfer_types::{Gid, ENGINE_NAME, ENGINE_VERSION};
 
 /// 原生方法命名空间前缀。
-pub const NATIVE_PREFIXES: [&str; 4] = ["task.", "engine.", "events.", "lan."];
+pub const NATIVE_PREFIXES: [&str; 5] = ["task.", "engine.", "events.", "lan.", "bt."];
 
 /// 引擎能力清单（`engine.getVersion` 的 `features` 字段）。
 ///
 /// 应用端"引擎信息"卡片与 TUI 都读它做能力展示——新增传输/协议能力
 /// （如 HLS）时必须同步到这里，否则引擎明明支持、界面上却看不到。
-pub const ENGINE_FEATURES: [&str; 18] = [
+pub const ENGINE_FEATURES: [&str; 19] = [
     "http",
     "resume",
     "checksum",
@@ -46,6 +46,9 @@ pub const ENGINE_FEATURES: [&str; 18] = [
     "lan-config",
     // MCP 服务（--mcp-listen-port：AI Agent 可通过 /mcp 调用引擎）
     "mcp",
+    // BT 反吸血（bt.getAntiLeech / bt.setAntiLeech / bt.refreshAntiLeech：
+    // 订阅 IP 区间 + peer_id / 客户端名规则）
+    "bt-antileech",
 ];
 
 /// 原生协议分发器。
@@ -367,6 +370,22 @@ impl NativeDispatcher {
                     .ok_or_else(|| "参数 enabled 缺失".to_string())?;
                 e.set_auto_update_trackers(enabled);
                 Ok(json!({"ok": true}))
+            }
+            // ---- BT 反吸血（订阅 IP 区间 + 客户端规则）----
+            "bt.getAntiLeech" => Ok(e.antileech_config_json()),
+            "bt.setAntiLeech" => {
+                let mut options = obj.clone();
+                options.remove("token");
+                e.set_antileech_config(&Value::Object(options))
+            }
+            "bt.refreshAntiLeech" => {
+                let id = obj.get("id").and_then(Value::as_str).map(String::from);
+                let mgr = e.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(mgr.refresh_antileech(id.as_deref()))
+                })
+                .map(|n| json!({"refreshed": n, "totalEntries": e.antileech_total_entries()}))
             }
             "engine.shutdown" | "engine.forceShutdown" => {
                 e.shutdown();

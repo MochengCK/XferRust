@@ -473,3 +473,126 @@ async fn resume_completed_file_skips_download() {
     assert!(engine.is_done());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 反吸血：IP 区间与 peer_id 前缀拦截（含热更新放行）
+// ---------------------------------------------------------------------------
+
+/// 组装「只封本机回环」的快照：e2e 的 seed 与 tracker 都在 127.0.0.1，
+/// 命中后引擎应完全连不上，3 秒内一片都下不到。
+fn loopback_blocklist() -> xfer_bt::AntiLeechSnapshot {
+    use xfer_bt::IpSet;
+    let lo = u32::from(std::net::Ipv4Addr::LOCALHOST);
+    xfer_bt::AntiLeechSnapshot::new(IpSet::new(vec![(lo, lo)], vec![]), Vec::new())
+}
+
+#[tokio::test]
+async fn antileech_blocks_ip_and_hot_update_releases_it() {
+    let dir = std::env::temp_dir().join(format!("xfer-bt-antileech-ip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let data: Vec<u8> = (0..(2 * PIECE_LEN + 321)).map(|i| (i % 241) as u8).collect();
+    let (taddr, seed_ref) = start_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let meta = meta_of(&make_torrent_bytes(&data, &tracker_url));
+    let seed = Arc::new(Seed {
+        data: Arc::new(data.clone()),
+        piece_len: PIECE_LEN,
+    });
+    let (sl, saddr) = bind_random().await;
+    *seed_ref.write().unwrap() = Some(saddr);
+    tokio::spawn(serve_seed(
+        sl,
+        seed,
+        InfoHash::from_bytes(&meta.info_hash),
+        PeerId::azureus_prefix(&[7u8; 12]),
+    ));
+
+    let cfg = test_config(&dir, &meta);
+    // TorrentEngine::new 已经返回 Arc<TorrentEngine>
+    let engine = TorrentEngine::new(meta, cfg).unwrap();
+    engine.set_antileech(Arc::new(loopback_blocklist()));
+
+    let cancel = CancellationToken::new();
+    let runner = tokio::spawn(engine.clone().run(cancel.clone()));
+    // 本地回环若未被拦，3 秒足够下完第一片
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(
+        done_pieces(&engine).is_empty(),
+        "反吸血名单内的 IP 不应建立连接"
+    );
+
+    // 热更新为空快照 = 关闭拦截，应立即可以下载
+    engine.set_antileech(Arc::new(xfer_bt::AntiLeechSnapshot::default()));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline && done_pieces(&engine).is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !done_pieces(&engine).is_empty(),
+        "解除拦截后应恢复下载"
+    );
+
+    cancel.cancel();
+    let _ = runner.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn antileech_blocks_peer_id_prefix() {
+    use xfer_bt::{ClientRule, ClientRuleTarget};
+
+    let dir = std::env::temp_dir().join(format!("xfer-bt-antileech-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let data: Vec<u8> = (0..(2 * PIECE_LEN + 77)).map(|i| (i % 239) as u8).collect();
+    let (taddr, seed_ref) = start_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let meta = meta_of(&make_torrent_bytes(&data, &tracker_url));
+    let seed = Arc::new(Seed {
+        data: Arc::new(data.clone()),
+        piece_len: PIECE_LEN,
+    });
+    let (sl, saddr) = bind_random().await;
+    *seed_ref.write().unwrap() = Some(saddr);
+    // 对端 peer_id 以 -XL 开头（迅雷风格前缀）
+    let mut pid = [0u8; 20];
+    pid[..8].copy_from_slice(b"-XL0012-");
+    tokio::spawn(serve_seed(
+        sl,
+        seed,
+        InfoHash::from_bytes(&meta.info_hash),
+        PeerId(pid),
+    ));
+
+    let cfg = test_config(&dir, &meta);
+    let engine = TorrentEngine::new(meta, cfg).unwrap();
+    engine.set_antileech(Arc::new(xfer_bt::AntiLeechSnapshot::new(
+        xfer_bt::IpSet::default(),
+        vec![ClientRule::new(ClientRuleTarget::PeerId, "-XL")],
+    )));
+
+    let cancel = CancellationToken::new();
+    let runner = tokio::spawn(engine.clone().run(cancel.clone()));
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(
+        done_pieces(&engine).is_empty(),
+        "peer_id 命中反吸血规则时不应建立会话"
+    );
+
+    engine.set_antileech(Arc::new(xfer_bt::AntiLeechSnapshot::default()));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline && done_pieces(&engine).is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !done_pieces(&engine).is_empty(),
+        "解除客户端规则后应恢复下载"
+    );
+
+    cancel.cancel();
+    let _ = runner.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

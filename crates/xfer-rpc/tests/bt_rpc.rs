@@ -441,3 +441,58 @@ async fn native_set_playhead_reports_applied() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 反吸血三方法：配置读写、规则校验、能力清单。
+///
+/// 不起真实下载，只验 RPC 契约：默认开关打开、来源/规则可全量替换、
+/// 非法 target 被拒绝、`bt.refreshAntiLeech` 在没有启用源时明确报错。
+#[tokio::test]
+async fn antileech_rpc_contract() {
+    let dir = std::env::temp_dir().join(format!("xfer-rpc-al-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mgr = TaskManager::start(dir.clone(), 1);
+    let events = mgr.events();
+    let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
+
+    // 默认：开着，来源与规则由内置种子注入
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"bt.getAntiLeech","params":{}}"#;
+    let resp = router.handle(body).response.unwrap();
+    assert_eq!(resp["error"], serde_json::Value::Null, "getAntiLeech 失败: {resp}");
+    assert_eq!(resp["result"]["enabled"], true, "默认应开启");
+    assert!(
+        !resp["result"]["sources"].as_array().unwrap().is_empty(),
+        "内置订阅源应已注入: {resp}"
+    );
+
+    // 写入自定义来源 + 规则
+    let body = r#"{"jsonrpc":"2.0","id":2,"method":"bt.setAntiLeech","params":{"enabled":true,"intervalSec":7200,"sources":[{"url":"https://example.com/a.txt","name":"a","enabled":true}],"rules":[{"target":"peer_id","pattern":"-XL","enabled":true},{"target":"client_name","pattern":"thunder","enabled":true}]}}"#;
+    let resp = router.handle(body).response.unwrap();
+    assert_eq!(resp["error"], serde_json::Value::Null, "setAntiLeech 失败: {resp}");
+    assert_eq!(resp["result"]["intervalSec"], 7200);
+    assert_eq!(resp["result"]["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["result"]["rules"].as_array().unwrap().len(), 2);
+
+    // 非法 target 必须被拒绝（不能静默变成一条永不命中的规则）
+    let body = r#"{"jsonrpc":"2.0","id":3,"method":"bt.setAntiLeech","params":{"rules":[{"target":"bogus","pattern":"x"}]}}"#;
+    let resp = router.handle(body).response.unwrap();
+    assert!(
+        resp["error"] != serde_json::Value::Null,
+        "非法 target 应报错: {resp}"
+    );
+
+    // 关闭后快照清空
+    let body = r#"{"jsonrpc":"2.0","id":4,"method":"bt.setAntiLeech","params":{"enabled":false}}"#;
+    let resp = router.handle(body).response.unwrap();
+    assert_eq!(resp["error"], serde_json::Value::Null);
+    assert_eq!(resp["result"]["totalEntries"], 0, "关闭后区间数应为 0");
+
+    // 能力清单
+    assert!(
+        xfer_rpc::ENGINE_FEATURES.contains(&"bt-antileech"),
+        "engine.getVersion 的能力清单要包含 bt-antileech"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

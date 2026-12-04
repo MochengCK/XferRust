@@ -14,8 +14,16 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 use xfer_bencode::{parse_magnet, parse_torrent, TorrentMeta};
-use xfer_bt::{ExistingDataPreview, TorrentConfig, TorrentEngine};
+use xfer_bt::{
+    AntiLeechSnapshot, ClientRule, ClientRuleTarget, ExistingDataPreview, TorrentConfig,
+    TorrentEngine,
+};
 use xfer_types::{Gid, PeerId};
+
+use crate::antileech::{
+    build_snapshot, cache_path, decode_body, fetch_source, merge_lists, parse_blocklist,
+    ParsedList,
+};
 
 // M6: catch_unwind for async futures
 use futures_util::future::FutureExt;
@@ -223,6 +231,17 @@ struct Inner {
     /// 全局 BT 封禁名单：IP → 封禁条目。作用于所有
     /// BT 任务（aria2 banPeer 的全局语义），随会话持久化。
     bt_bans: HashMap<IpAddr, BtBanEntry>,
+    /// 反吸血总开关（默认开）。
+    anti_leech_enabled: bool,
+    /// 订阅刷新周期（秒，默认 24h）。
+    anti_leech_interval_sec: u64,
+    /// 反吸血订阅源（内置 + 自定义）。
+    anti_leech_sources: Vec<AntiLeechSource>,
+    /// 反吸血客户端规则。
+    anti_leech_rules: Vec<AntiLeechRule>,
+    /// 内置源/规则是否已注入：只在**首次**（旧会话无该标记）注入，
+    /// 用户删光后不再补回。
+    anti_leech_seeded: bool,
     // 全局下载限速不再用共享令牌桶承载：每个任务持有自己的限速器，
     // rate 由 apply_task_rate_limits 按 eff_limit（单任务优先，未设置跟随全局）合成同步。
 }
@@ -267,6 +286,67 @@ pub struct TrackerSubscription {
     #[serde(default)]
     pub last_trackers: Vec<String>,
 }
+
+/// BT 反吸血订阅源（IP/CIDR 列表）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AntiLeechSource {
+    /// 唯一标识（内置源固定 id，自定义源随机）。
+    pub id: String,
+    /// 订阅名称（用户可改；空时前端回退显示 URL）。
+    pub name: String,
+    /// 远程 URL（HTTP/HTTPS），返回 IP/CIDR 列表（可 gzip）。
+    pub url: String,
+    /// 是否启用该源。
+    pub enabled: bool,
+    /// 内置源标记（仅用于展示；删除后不会自动补回）。
+    pub builtin: bool,
+    /// 上次成功更新时间（Unix 秒；0 = 从未）。
+    pub last_updated: u64,
+    /// 上次成功解析的区间条数。
+    pub last_count: usize,
+    /// 上次刷新错误（空 = 成功）。
+    pub last_error: String,
+}
+
+/// BT 反吸血客户端规则（peer_id 前缀 / BEP 10 客户端名）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AntiLeechRule {
+    /// 唯一标识。
+    pub id: String,
+    /// 展示名（内置规则带名称；自定义可留空，前端回退显示 pattern）。
+    pub label: String,
+    /// 匹配目标：`peer_id` 或 `client_name`。
+    pub target: String,
+    /// 匹配模式（peer_id 前缀区分大小写；客户端名包含匹配、忽略大小写）。
+    pub pattern: String,
+    pub enabled: bool,
+    pub builtin: bool,
+}
+
+/// 内置反吸血订阅源：只在首次启动注入，用户删除后不再补回。
+const BUILTIN_ANTILEECH_SOURCES: [(&str, &str, &str); 2] = [
+    (
+        "builtin-naunter",
+        "Naunter BT BlockLists",
+        "https://raw.githubusercontent.com/Naunter/BT_BlockLists/master/bt_blocklists.gz",
+    ),
+    (
+        "builtin-pbh",
+        "PBH BTN Collected Rules",
+        "https://raw.githubusercontent.com/PBH-BTN/BTN-Collected-Rules/main/ip-blacklist.txt",
+    ),
+];
+
+/// 内置客户端规则（(label, target, pattern)）。只注入一次。
+const BUILTIN_ANTILEECH_RULES: [(&str, &str, &str); 4] = [
+    ("迅雷", "peer_id", "-XL"),
+    ("迅雷（SD）", "peer_id", "-SD"),
+    ("迅雷", "client_name", "xunlei"),
+    ("迅雷 Thunder", "client_name", "thunder"),
+];
+
+/// 反吸血订阅默认刷新周期（秒）：24 小时。
+const DEFAULT_ANTILEECH_INTERVAL_SEC: u64 = 24 * 3600;
 
 /// 引擎核心：任务生命周期管理。
 /// HTTP 客户端后台构建期间置位"忙碌"的标志守卫。
@@ -317,6 +397,15 @@ pub struct TaskManager {
     sub_kick: Notify,
     /// 待立即刷新的订阅源 id（与 sub_kick 配对使用，唤醒时整体取走）。
     sub_pending: Mutex<Vec<String>>,
+    /// 反吸血订阅立即刷新信号（增删/启用来源、手动刷新）。
+    antileech_kick: Notify,
+    /// 当前反吸血快照（从缓存 + 规则构建）：BT 引擎启动时直接下发，
+    /// 免去每个任务重复读盘解析；配置/缓存变化时整体替换。
+    antileech_snapshot: Mutex<Arc<AntiLeechSnapshot>>,
+    /// 反吸血订阅刷新串行锁：定时 tick、配置变更 kick 与手动刷新
+    /// 可能同时到达，重复抓取同一 URL 既浪费流量，也会让「临时文件 +
+    /// rename」互相踩（后到的 rename 找不到已被前一个移走的临时文件）。
+    antileech_refresh_lock: tokio::sync::Mutex<()>,
     events: broadcast::Sender<EngineEvent>,
     /// HTTP 客户端（按 `user-agent` / `all-proxy` 全局选项构建，变更时重建）。
     client: std::sync::RwLock<reqwest::Client>,
@@ -382,6 +471,11 @@ impl TaskManager {
                 tracker_subscriptions: Vec::new(),
                 auto_update_trackers: true,
                 bt_bans: HashMap::new(),
+                anti_leech_enabled: true,
+                anti_leech_interval_sec: DEFAULT_ANTILEECH_INTERVAL_SEC,
+                anti_leech_sources: Vec::new(),
+                anti_leech_rules: Vec::new(),
+                anti_leech_seeded: false,
             }),
             preview_jobs: Arc::new(Mutex::new(HashMap::new())),
             preview_sem: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -389,6 +483,9 @@ impl TaskManager {
             kick: Notify::new(),
             sub_kick: Notify::new(),
             sub_pending: Mutex::new(Vec::new()),
+            antileech_kick: Notify::new(),
+            antileech_snapshot: Mutex::new(Arc::new(AntiLeechSnapshot::default())),
+            antileech_refresh_lock: tokio::sync::Mutex::new(()),
             events: tx,
             client: std::sync::RwLock::new(xfer_http::build_client()),
             client_sig: Mutex::new(None),
@@ -536,11 +633,38 @@ impl TaskManager {
                 }
             }
         });
+        // 反吸血订阅：每小时做一次 TTL 检查（默认 24h），
+        // 新增/启用来源或手动刷新走 antileech_kick 立即处理。
+        let al_refresher = self.clone();
+        tokio::spawn(async move {
+            // interval 首个 tick 立即触发 = 启动时检查一次：旧会话里
+            // last_updated = 0 的来源（从未成功拉过）会立刻尝试联网
+            let mut hour = tokio::time::interval(Duration::from_secs(3600));
+            hour.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = al_refresher.antileech_kick.notified() => {
+                        let _ = al_refresher.refresh_expired_antileech().await;
+                    }
+                    _ = hour.tick() => {
+                        let _ = al_refresher.refresh_expired_antileech().await;
+                    }
+                }
+            }
+        });
     }
 
     /// 构造并启动调度器（须在 tokio runtime 内调用）。
     pub fn start(download_dir: PathBuf, max_concurrent: usize) -> Arc<Self> {
         let mgr = Self::new(download_dir, max_concurrent);
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            if !inner.anti_leech_seeded {
+                Self::seed_antileech_locked(&mut inner);
+            }
+        }
+        mgr.rebuild_antileech_snapshot();
         mgr.spawn_scheduler();
         mgr
     }
@@ -700,6 +824,54 @@ impl TaskManager {
         {
             mgr.inner.lock().unwrap().auto_update_trackers = auto;
         }
+        // 恢复反吸血配置（总开关 / 周期 / 来源 / 规则 / 内置项已注入标记）
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            if let Some(enabled) = v
+                .as_ref()
+                .and_then(|v| v["settings"]["antiLeechEnabled"].as_bool())
+            {
+                inner.anti_leech_enabled = enabled;
+            }
+            if let Some(secs) = v
+                .as_ref()
+                .and_then(|v| v["settings"]["antiLeechIntervalSec"].as_u64())
+            {
+                inner.anti_leech_interval_sec = secs.max(3600);
+            }
+            // 注意与 Tracker 订阅不同：**空数组也要接受**——用户可能是
+            // 主动把内置源全删了，退回默认会把它们又变出来
+            if let Some(list) = v
+                .as_ref()
+                .and_then(|v| v["settings"]["antiLeechSources"].as_array())
+            {
+                inner.anti_leech_sources = list
+                    .iter()
+                    .filter_map(|s| serde_json::from_value(s.clone()).ok())
+                    .collect();
+            }
+            if let Some(list) = v
+                .as_ref()
+                .and_then(|v| v["settings"]["antiLeechRules"].as_array())
+            {
+                inner.anti_leech_rules = list
+                    .iter()
+                    .filter_map(|r| serde_json::from_value(r.clone()).ok())
+                    .collect();
+            }
+            if v.as_ref()
+                .and_then(|v| v["settings"]["antiLeechSeeded"].as_bool())
+                == Some(true)
+            {
+                inner.anti_leech_seeded = true;
+            }
+            // 旧会话没有反吸血字段：注入内置源与规则（只此一次）
+            if !inner.anti_leech_seeded {
+                Self::seed_antileech_locked(&mut inner);
+            }
+        }
+        // 用本地缓存构建快照：随后启动的 BT 任务无需联网即可带上名单
+        mgr.rebuild_antileech_snapshot();
         if let Some(v) = v {
             mgr.restore_tasks(&v);
         }
@@ -1007,6 +1179,12 @@ impl TaskManager {
                 "trackerSources": inner.tracker_sources.clone(),
                 "autoUpdateTrackers": inner.auto_update_trackers,
                 "btIpBans": bt_ip_bans,
+                "antiLeechEnabled": inner.anti_leech_enabled,
+                "antiLeechIntervalSec": inner.anti_leech_interval_sec,
+                "antiLeechSources": inner.anti_leech_sources.clone(),
+                "antiLeechRules": inner.anti_leech_rules.clone(),
+                // 内置项是否已注入：用户删光后重启不再补回
+                "antiLeechSeeded": inner.anti_leech_seeded,
             },
             "stoppedTotal": inner.stopped_total,
             "tasks": tasks,
@@ -3865,6 +4043,393 @@ impl TaskManager {
     }
 
     // ------------------------------------------------------------------
+    // BT 反吸血（订阅 IP 区间 + 客户端规则）
+    // ------------------------------------------------------------------
+
+    /// 反吸血缓存目录：与会话文件同级的 `antileech/`（无会话时退 `~/.xfer/antileech`）。
+    fn antileech_cache_dir(&self) -> PathBuf {
+        let session = self.inner.lock().unwrap().session.clone();
+        session
+            .and_then(|p| p.parent().map(|d| d.join("antileech")))
+            .unwrap_or_else(crate::antileech::default_cache_dir)
+    }
+
+    /// 首次注入内置订阅源与内置客户端规则。
+    ///
+    /// `anti_leech_seeded` 一旦置位就随会话持久化：用户把内置项删光后
+    /// 重启不会再冒出来。
+    fn seed_antileech_locked(inner: &mut Inner) {
+        for (id, name, url) in BUILTIN_ANTILEECH_SOURCES {
+            inner.anti_leech_sources.push(AntiLeechSource {
+                id: id.to_string(),
+                name: name.to_string(),
+                url: url.to_string(),
+                enabled: true,
+                builtin: true,
+                last_updated: 0,
+                last_count: 0,
+                last_error: String::new(),
+            });
+        }
+        for (label, target, pattern) in BUILTIN_ANTILEECH_RULES {
+            inner.anti_leech_rules.push(AntiLeechRule {
+                id: generate_id(),
+                label: label.to_string(),
+                target: target.to_string(),
+                pattern: pattern.to_string(),
+                enabled: true,
+                builtin: true,
+            });
+        }
+        inner.anti_leech_seeded = true;
+    }
+
+    /// 从本地缓存重建快照（不联网）：启动、配置变更与刷新结束后调用。
+    fn rebuild_antileech_snapshot(&self) -> Arc<AntiLeechSnapshot> {
+        let (enabled, sources, rules) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.anti_leech_enabled,
+                inner.anti_leech_sources.clone(),
+                inner.anti_leech_rules.clone(),
+            )
+        };
+        let snapshot = if !enabled {
+            // 总开关关闭：下发空快照 = 立即放行（已连接由 set_antileech 一并处理）
+            Arc::new(AntiLeechSnapshot::default())
+        } else {
+            let dir = self.antileech_cache_dir();
+            let mut lists: Vec<ParsedList> = Vec::new();
+            for source in sources.iter().filter(|s| s.enabled) {
+                let path = cache_path(&dir, &source.url);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(text) = decode_body(&bytes) {
+                        lists.push(parse_blocklist(&text));
+                    }
+                }
+            }
+            let rules = rules
+                .iter()
+                .filter(|r| r.enabled)
+                .filter_map(|r| {
+                    ClientRuleTarget::parse(&r.target)
+                        .map(|target| ClientRule::new(target, r.pattern.clone()))
+                })
+                .collect();
+            Arc::new(build_snapshot(merge_lists(&lists), rules))
+        };
+        *self.antileech_snapshot.lock().unwrap() = snapshot.clone();
+        snapshot
+    }
+
+    /// 重建快照并下发到所有活动 BT 引擎。
+    fn rebuild_antileech_and_apply(&self) {
+        self.rebuild_antileech_snapshot();
+        self.apply_antileech_to_running();
+    }
+
+    /// 把当前快照下发到指定 BT 引擎（任务启动路径）。
+    fn apply_antileech_to_engine(&self, engine: &Arc<TorrentEngine>) {
+        let snapshot = self.antileech_snapshot.lock().unwrap().clone();
+        engine.set_antileech(snapshot);
+    }
+
+    /// 把当前快照下发到所有活动 BT 引擎（配置/列表变化路径）。
+    fn apply_antileech_to_running(&self) {
+        let snapshot = self.antileech_snapshot.lock().unwrap().clone();
+        let engines: Vec<Arc<TorrentEngine>> =
+            self.bt_engines.lock().unwrap().values().cloned().collect();
+        for engine in engines {
+            engine.set_antileech(snapshot.clone());
+        }
+    }
+
+    /// 当前反吸血封禁区间条数（RPC 展示用）。
+    pub fn antileech_total_entries(&self) -> usize {
+        self.antileech_snapshot.lock().unwrap().ips.len()
+    }
+
+    /// 反吸血配置 + 状态（`bt.getAntiLeech` 的输出）。
+    pub fn antileech_config_json(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        let total = self.antileech_snapshot.lock().unwrap().ips.len();
+        json!({
+            "enabled": inner.anti_leech_enabled,
+            "intervalSec": inner.anti_leech_interval_sec,
+            "totalEntries": total,
+            "sources": inner.anti_leech_sources,
+            "rules": inner.anti_leech_rules,
+        })
+    }
+
+    /// 更新反吸血配置（部分更新；`sources` / `rules` 为全量替换）。
+    pub fn set_antileech_config(&self, partial: &Value) -> Result<Value, String> {
+        let Some(obj) = partial.as_object() else {
+            return Err("options 必须是对象".into());
+        };
+        let mut sources_changed = false;
+        let mut enabled_changed = false;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                if inner.anti_leech_enabled != enabled {
+                    inner.anti_leech_enabled = enabled;
+                    enabled_changed = true;
+                }
+            }
+            if let Some(secs) = obj.get("intervalSec").and_then(Value::as_u64) {
+                // 下限 1 小时：订阅列表一天更新一次，再密没有意义且容易被限流
+                inner.anti_leech_interval_sec = secs.max(3600);
+            }
+            if let Some(list) = obj.get("sources") {
+                let arr = list.as_array().ok_or("sources 必须是数组")?;
+                let mut next: Vec<AntiLeechSource> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let url = item
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if url.is_empty() {
+                        return Err("订阅源 URL 不能为空".into());
+                    }
+                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                        return Err(format!("订阅源 URL 必须以 http:// 或 https:// 开头: {url}"));
+                    }
+                    // 同一 URL 只保留一条（编辑名称/启停时前端可能整表提交）
+                    if next.iter().any(|s| s.url == url) {
+                        continue;
+                    }
+                    // 同一 URL 的既有状态（上次更新 / 条数 / 错误）保留，
+                    // 否则改名或切启停会把界面上的"上次更新"清空
+                    let prev = inner.anti_leech_sources.iter().find(|s| s.url == url);
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| prev.map(|s| s.id.clone()))
+                        .unwrap_or_else(generate_id);
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| prev.map(|s| s.name.clone()))
+                        .unwrap_or_else(|| url.clone());
+                    next.push(AntiLeechSource {
+                        id,
+                        name,
+                        url,
+                        enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        builtin: item
+                            .get("builtin")
+                            .and_then(Value::as_bool)
+                            .or_else(|| prev.map(|s| s.builtin))
+                            .unwrap_or(false),
+                        last_updated: prev.map(|s| s.last_updated).unwrap_or(0),
+                        last_count: prev.map(|s| s.last_count).unwrap_or(0),
+                        last_error: prev.map(|s| s.last_error.clone()).unwrap_or_default(),
+                    });
+                }
+                // 列表有提交就按"可能变化"处理：是否真正重拉由后台的 TTL 判断
+                // （新来源 last_updated = 0，必然到期；只改名/切启停不会白拉）
+                sources_changed = true;
+                inner.anti_leech_sources = next;
+            }
+            if let Some(list) = obj.get("rules") {
+                let arr = list.as_array().ok_or("rules 必须是数组")?;
+                let mut next: Vec<AntiLeechRule> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let target_raw = item
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let target = ClientRuleTarget::parse(target_raw).ok_or_else(|| {
+                        format!("规则 target 非法（只能是 peer_id / client_name）: {target_raw}")
+                    })?;
+                    let pattern = item
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if pattern.is_empty() {
+                        return Err("规则 pattern 不能为空".into());
+                    }
+                    if next
+                        .iter()
+                        .any(|r| r.target == target.as_str() && r.pattern == pattern)
+                    {
+                        continue;
+                    }
+                    let prev = inner
+                        .anti_leech_rules
+                        .iter()
+                        .find(|r| r.target == target.as_str() && r.pattern == pattern);
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| prev.map(|r| r.id.clone()))
+                        .unwrap_or_else(generate_id);
+                    let label = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| prev.map(|r| r.label.clone()))
+                        .unwrap_or_default();
+                    next.push(AntiLeechRule {
+                        id,
+                        label,
+                        target: target.as_str().to_string(),
+                        pattern,
+                        enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        builtin: item
+                            .get("builtin")
+                            .and_then(Value::as_bool)
+                            .or_else(|| prev.map(|r| r.builtin))
+                            .unwrap_or(false),
+                    });
+                }
+                inner.anti_leech_rules = next;
+            }
+            // 用户已经手动配置过：此后不再自动补内置项
+            inner.anti_leech_seeded = true;
+        }
+        self.rebuild_antileech_and_apply();
+        if sources_changed || enabled_changed {
+            // 新增/启用来源（或重新打开开关）时让后台按 TTL 立即检查一次：
+            // 新来源 last_updated = 0，会被判为到期并立刻拉取
+            self.antileech_kick.notify_one();
+        }
+        self.save_session_now();
+        Ok(self.antileech_config_json())
+    }
+
+    /// 刷新反吸血订阅：`id=None` 表示全部启用源（忽略 TTL）。
+    pub async fn refresh_antileech(&self, id: Option<&str>) -> Result<usize, String> {
+        let targets: Vec<(String, String)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .anti_leech_sources
+                .iter()
+                .filter(|s| s.enabled && id.map_or(true, |want| want == s.id))
+                .map(|s| (s.id.clone(), s.url.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(if id.is_some() {
+                "订阅源不存在或未启用".to_string()
+            } else {
+                "没有启用的反吸血订阅源".to_string()
+            });
+        }
+        self.refresh_antileech_targets(targets).await
+    }
+
+    /// 只刷新到期的源（定时 tick 用）。
+    pub async fn refresh_expired_antileech(&self) -> Result<usize, String> {
+        let now = now_unix();
+        let targets: Vec<(String, String)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .anti_leech_sources
+                .iter()
+                .filter(|s| {
+                    s.enabled
+                        && (s.last_updated == 0
+                            || now.saturating_sub(s.last_updated)
+                                >= inner.anti_leech_interval_sec)
+                })
+                .map(|s| (s.id.clone(), s.url.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        self.refresh_antileech_targets(targets).await
+    }
+
+    /// 逐个抓取、解析并写缓存；单源失败只记录错误，不影响其它源。
+    async fn refresh_antileech_targets(
+        &self,
+        targets: Vec<(String, String)>,
+    ) -> Result<usize, String> {
+        // 串行化：定时 / kick / 手动三条路径不并发抓同一批源
+        let _serial = self.antileech_refresh_lock.lock().await;
+        let mut total = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for (sid, url) in targets {
+            match self.refresh_one_antileech_source(&sid, &url).await {
+                Ok(count) => {
+                    total += count;
+                    tracing::info!(id = %sid, url = %url, count, "反吸血订阅刷新完成");
+                }
+                Err(e) => {
+                    tracing::warn!(id = %sid, url = %url, error = %e, "反吸血订阅刷新失败");
+                    errors.push(format!("{sid}: {e}"));
+                }
+            }
+        }
+        self.rebuild_antileech_and_apply();
+        self.save_session_now();
+        if total == 0 && !errors.is_empty() {
+            Err(errors.join("; "))
+        } else {
+            Ok(total)
+        }
+    }
+
+    /// 抓取并解析单个订阅源：成功写缓存并更新状态，失败保留旧缓存。
+    async fn refresh_one_antileech_source(&self, id: &str, url: &str) -> Result<usize, String> {
+        let client = self.client.read().unwrap().clone();
+        let result: Result<ParsedList, String> = async {
+            let bytes = fetch_source(&client, url).await?;
+            let text = decode_body(&bytes)?;
+            let parsed = parse_blocklist(&text);
+            if parsed.is_empty() {
+                return Err("订阅源没有解析出任何 IP 区间".to_string());
+            }
+            // 写缓存：临时文件 + rename，避免中断留下半截文件
+            let dir = self.antileech_cache_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+            let path = cache_path(&dir, url);
+            // 临时文件名带随机后缀：即便有并发写（例如未来去掉串行锁），
+            // 也不会两个任务抢同一个临时文件
+            let tmp = path.with_extension(format!("{}.tmp", generate_id()));
+            std::fs::write(&tmp, &bytes).map_err(|e| format!("写入缓存失败: {e}"))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("替换缓存失败: {e}"))?;
+            Ok(parsed)
+        }
+        .await;
+
+        let mut inner = self.inner.lock().unwrap();
+        match result {
+            Ok(parsed) => {
+                if let Some(source) = inner.anti_leech_sources.iter_mut().find(|s| s.id == id) {
+                    source.last_updated = now_unix();
+                    source.last_count = parsed.entries;
+                    source.last_error = String::new();
+                }
+                Ok(parsed.entries)
+            }
+            Err(e) => {
+                if let Some(source) = inner.anti_leech_sources.iter_mut().find(|s| s.id == id) {
+                    source.last_error = e.clone();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // HTTP 任务 URI 维护（changeUri / getServers）
     // ------------------------------------------------------------------
 
@@ -5141,6 +5706,9 @@ async fn drive_bt_download(
         .insert(task.gid.clone(), engine.clone());
     // 新引擎应用全局封禁名单（断开/拒绝名单内 IP 的连接）
     _mgr.apply_bans_to_engine(&engine);
+    // 新引擎应用反吸血快照（IP 区间 + 客户端规则；快照已在内存中，
+    // 这里只做一次 Arc 克隆，不读盘）
+    _mgr.apply_antileech_to_engine(&engine);
     // 应用该任务的实际生效限速（单任务优先覆盖，未设置跟随全局）
     _mgr.apply_task_rate_limits(&task);
     // 记录数据路径：删除任务时据此清理控制文件与数据文件（磁力链接在元信息到手后补齐）

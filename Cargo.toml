@@ -28,6 +28,9 @@ getrandom = "0.3"
 # 字符集解码（中文站点常用 GBK/GB2312 的百分号编码，见 xfer-types::text）
 encoding_rs = "0.8"
 base64 = "0.22"
+# BT 反吸血订阅：订阅列表常见 .gz，HTTP 层不保证带 Content-Encoding，
+# 需按魔数自行解压
+flate2 = "1"
 # 局域网传输（xfer-lan）：纯 Rust 密码学，可交叉编译到 Android
 # - ecdh：P-256 ECDH（协议 2.1 的会话密钥）
 # - aes：AES-256-GCM 分帧；alloc：密文/明文走 Vec

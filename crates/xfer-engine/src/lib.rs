@@ -4,6 +4,7 @@
 //! 告警）、任务管理器（状态机/并发调度/断点续传/事件广播）。
 //! 本 crate 不依赖任何 RPC/传输层——协议适配由上层组装。
 
+pub mod antileech;
 mod manager;
 mod task;
 
@@ -13,8 +14,8 @@ pub mod host_config;
 use std::path::PathBuf;
 
 pub use manager::{
-    default_session_path, EngineEvent, TaskManager, TrackerSubscription, DEFAULT_MIN_SPLIT_SIZE,
-    DEFAULT_SPLIT_CONNECTIONS,
+    default_session_path, AntiLeechRule, AntiLeechSource, EngineEvent, TaskManager,
+    TrackerSubscription, DEFAULT_MIN_SPLIT_SIZE, DEFAULT_SPLIT_CONNECTIONS,
 };
 pub use task::{status_json_native, Status};
 
