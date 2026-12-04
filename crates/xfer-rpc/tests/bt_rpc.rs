@@ -452,10 +452,10 @@ async fn native_set_playhead_reports_applied() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 反吸血三方法：配置读写、规则校验、能力清单。
+/// 反吸血四方法：配置读写、应用层内置项注入、规则校验、能力清单。
 ///
-/// 不起真实下载，只验 RPC 契约：默认开关打开、来源/规则可全量替换、
-/// 非法 target 被拒绝、`bt.refreshAntiLeech` 在没有启用源时明确报错。
+/// 不起真实下载，只验 RPC 契约：默认开关打开且**引擎不内置来源**、
+/// `bt.seedAntiLeech` 注入内置项、来源/规则可全量替换、非法 target 被拒绝。
 #[tokio::test]
 async fn antileech_rpc_contract() {
     let dir = std::env::temp_dir().join(format!("xfer-rpc-al-{}", std::process::id()));
@@ -466,15 +466,29 @@ async fn antileech_rpc_contract() {
     let events = mgr.events();
     let router = Arc::new(RpcRouter::new(None, mgr.clone(), events));
 
-    // 默认：开着，来源与规则由内置种子注入
+    // 默认：开着，但引擎自身不内置任何来源/规则（内置项归应用层）
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"bt.getAntiLeech","params":{}}"#;
     let resp = router.handle(body).response.unwrap();
     assert_eq!(resp["error"], serde_json::Value::Null, "getAntiLeech 失败: {resp}");
     assert_eq!(resp["result"]["enabled"], true, "默认应开启");
-    assert!(
-        !resp["result"]["sources"].as_array().unwrap().is_empty(),
-        "内置订阅源应已注入: {resp}"
+    assert_eq!(
+        resp["result"]["sources"].as_array().unwrap().len(),
+        0,
+        "引擎不应内置订阅源: {resp}"
     );
+    assert_eq!(
+        resp["result"]["rules"].as_array().unwrap().len(),
+        0,
+        "引擎不应内置客户端规则: {resp}"
+    );
+
+    // 应用层注入内置项：返回完整配置，且条目带 builtin 标记
+    let body = r#"{"jsonrpc":"2.0","id":5,"method":"bt.seedAntiLeech","params":{"sources":[{"id":"builtin-a","name":"A","url":"https://example.com/builtin.txt"}],"rules":[{"label":"L","target":"peer_id","pattern":"-XL"}]}}"#;
+    let resp = router.handle(body).response.unwrap();
+    assert_eq!(resp["error"], serde_json::Value::Null, "seedAntiLeech 失败: {resp}");
+    assert_eq!(resp["result"]["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["result"]["sources"][0]["builtin"], true);
+    assert_eq!(resp["result"]["rules"].as_array().unwrap().len(), 1);
 
     // 写入自定义来源 + 规则
     let body = r#"{"jsonrpc":"2.0","id":2,"method":"bt.setAntiLeech","params":{"enabled":true,"intervalSec":7200,"sources":[{"url":"https://example.com/a.txt","name":"a","enabled":true}],"rules":[{"target":"peer_id","pattern":"-XL","enabled":true},{"target":"client_name","pattern":"thunder","enabled":true}]}}"#;
