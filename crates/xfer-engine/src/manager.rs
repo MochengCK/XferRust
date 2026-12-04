@@ -323,27 +323,9 @@ pub struct AntiLeechRule {
     pub builtin: bool,
 }
 
-/// 内置反吸血订阅源：只在首次启动注入，用户删除后不再补回。
-const BUILTIN_ANTILEECH_SOURCES: [(&str, &str, &str); 2] = [
-    (
-        "builtin-naunter",
-        "Naunter BT BlockLists",
-        "https://raw.githubusercontent.com/Naunter/BT_BlockLists/master/bt_blocklists.gz",
-    ),
-    (
-        "builtin-pbh",
-        "PBH BTN Collected Rules",
-        "https://raw.githubusercontent.com/PBH-BTN/BTN-Collected-Rules/main/ip-blacklist.txt",
-    ),
-];
-
-/// 内置客户端规则（(label, target, pattern)）。只注入一次。
-const BUILTIN_ANTILEECH_RULES: [(&str, &str, &str); 4] = [
-    ("迅雷", "peer_id", "-XL"),
-    ("迅雷（SD）", "peer_id", "-SD"),
-    ("迅雷", "client_name", "xunlei"),
-    ("迅雷 Thunder", "client_name", "thunder"),
-];
+// 反吸血内置订阅源与内置客户端规则**由应用层持有**：引擎默认不内置任何来源，
+// 桌面端 / Android 端在连接后通过 `bt.seedAntiLeech` 传入（见
+// [`TaskManager::seed_antileech_defaults`]）。
 
 /// 反吸血订阅默认刷新周期（秒）：24 小时。
 const DEFAULT_ANTILEECH_INTERVAL_SEC: u64 = 24 * 3600;
@@ -658,12 +640,6 @@ impl TaskManager {
     /// 构造并启动调度器（须在 tokio runtime 内调用）。
     pub fn start(download_dir: PathBuf, max_concurrent: usize) -> Arc<Self> {
         let mgr = Self::new(download_dir, max_concurrent);
-        {
-            let mut inner = mgr.inner.lock().unwrap();
-            if !inner.anti_leech_seeded {
-                Self::seed_antileech_locked(&mut inner);
-            }
-        }
         mgr.rebuild_antileech_snapshot();
         mgr.spawn_scheduler();
         mgr
@@ -864,10 +840,6 @@ impl TaskManager {
                 == Some(true)
             {
                 inner.anti_leech_seeded = true;
-            }
-            // 旧会话没有反吸血字段：注入内置源与规则（只此一次）
-            if !inner.anti_leech_seeded {
-                Self::seed_antileech_locked(&mut inner);
             }
         }
         // 用本地缓存构建快照：随后启动的 BT 任务无需联网即可带上名单
@@ -4054,34 +4026,132 @@ impl TaskManager {
             .unwrap_or_else(crate::antileech::default_cache_dir)
     }
 
-    /// 首次注入内置订阅源与内置客户端规则。
+    /// 应用层注入内置订阅源与内置客户端规则（`bt.seedAntiLeech`）。
     ///
-    /// `anti_leech_seeded` 一旦置位就随会话持久化：用户把内置项删光后
-    /// 重启不会再冒出来。
-    fn seed_antileech_locked(inner: &mut Inner) {
-        for (id, name, url) in BUILTIN_ANTILEECH_SOURCES {
-            inner.anti_leech_sources.push(AntiLeechSource {
-                id: id.to_string(),
-                name: name.to_string(),
-                url: url.to_string(),
-                enabled: true,
-                builtin: true,
-                last_updated: 0,
-                last_count: 0,
-                last_error: String::new(),
-            });
+    /// 引擎自身不内置任何来源：内置项由桌面端 / Android 端在连接后传入。
+    /// 语义：
+    /// - 从未注入过：把传入项作为内置项追加（同 id / 同规则已存在则跳过）；
+    /// - 已经注入过：只校正**仍存在**的内置项名称与 URL（上游地址变了也能跟上），
+    ///   用户删掉的内置项不会被补回；
+    /// - 传入空数组是合法的：表示这一版应用没有内置项，不改动现有配置。
+    pub fn seed_antileech_defaults(&self, partial: &Value) -> Result<Value, String> {
+        let Some(obj) = partial.as_object() else {
+            return Err("options 必须是对象".into());
+        };
+        let mut sources_changed = false;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            // 这条标记随会话持久化：一旦应用交付过内置项，用户删掉的就不补回
+            let seeded = inner.anti_leech_seeded;
+            if let Some(arr) = obj.get("sources").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Some(url) = item
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                        continue;
+                    }
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(url)
+                        .to_string();
+                    if let Some(existing) = inner
+                        .anti_leech_sources
+                        .iter_mut()
+                        .find(|s| s.builtin && s.id == id)
+                    {
+                        if existing.url != url {
+                            existing.url = url.to_string();
+                            existing.name = name;
+                            // 旧缓存按旧 URL 哈希，换地址后等于失效：清掉状态等下一轮重拉
+                            existing.last_updated = 0;
+                            existing.last_count = 0;
+                            existing.last_error.clear();
+                            sources_changed = true;
+                        } else if existing.name != name {
+                            existing.name = name;
+                        }
+                    } else if !seeded {
+                        inner.anti_leech_sources.push(AntiLeechSource {
+                            id: id.to_string(),
+                            name,
+                            url: url.to_string(),
+                            enabled: true,
+                            builtin: true,
+                            last_updated: 0,
+                            last_count: 0,
+                            last_error: String::new(),
+                        });
+                        sources_changed = true;
+                    }
+                }
+            }
+            if let Some(arr) = obj.get("rules").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(target_raw) = item.get("target").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(target) = ClientRuleTarget::parse(target_raw) else {
+                        continue;
+                    };
+                    let Some(pattern) = item
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let label = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    // 规则的稳定身份是 target + pattern（旧版注入的 id 是随机的）
+                    if let Some(existing) = inner.anti_leech_rules.iter_mut().find(|r| {
+                        r.builtin && r.target == target.as_str() && r.pattern == pattern
+                    }) {
+                        if !label.is_empty() && existing.label != label {
+                            existing.label = label;
+                        }
+                    } else if !seeded {
+                        inner.anti_leech_rules.push(AntiLeechRule {
+                            id: generate_id(),
+                            label,
+                            target: target.as_str().to_string(),
+                            pattern: pattern.to_string(),
+                            enabled: true,
+                            builtin: true,
+                        });
+                    }
+                }
+            }
+            inner.anti_leech_seeded = true;
         }
-        for (label, target, pattern) in BUILTIN_ANTILEECH_RULES {
-            inner.anti_leech_rules.push(AntiLeechRule {
-                id: generate_id(),
-                label: label.to_string(),
-                target: target.to_string(),
-                pattern: pattern.to_string(),
-                enabled: true,
-                builtin: true,
-            });
+        self.rebuild_antileech_and_apply();
+        if sources_changed {
+            // 新来源 last_updated = 0，会立刻被判为到期并拉取
+            self.antileech_kick.notify_one();
         }
-        inner.anti_leech_seeded = true;
+        self.save_session_now();
+        Ok(self.antileech_config_json())
     }
 
     /// 从本地缓存重建快照（不联网）：启动、配置变更与刷新结束后调用。
@@ -7874,5 +7944,48 @@ mod tests {
         assert_eq!(done["files"][0]["verifiedLength"], 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 引擎自身不内置任何来源；内置项由应用注入，且只注入一次。
+    #[test]
+    fn seed_antileech_defaults_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "xfer-antileech-seed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = TaskManager::new(dir.clone(), 1);
+
+        // 默认：引擎不内置任何来源 / 规则
+        let cfg = mgr.antileech_config_json();
+        assert_eq!(cfg["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(cfg["rules"].as_array().unwrap().len(), 0);
+
+        let seed = serde_json::json!({
+            "sources": [{"id": "builtin-a", "name": "A", "url": "https://example.com/a.txt"}],
+            "rules": [{"label": "L", "target": "peer_id", "pattern": "-XL"}]
+        });
+        let cfg = mgr.seed_antileech_defaults(&seed).unwrap();
+        assert_eq!(cfg["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["sources"][0]["builtin"], true);
+        assert_eq!(cfg["rules"].as_array().unwrap().len(), 1);
+
+        // 同一 id 再次注入：只校正 URL，不重复追加
+        let seed2 = serde_json::json!({
+            "sources": [{"id": "builtin-a", "name": "A", "url": "https://example.com/b.txt"}]
+        });
+        let cfg = mgr.seed_antileech_defaults(&seed2).unwrap();
+        let sources = cfg["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["url"], "https://example.com/b.txt");
+
+        // 用户删光后再注入：不补回
+        mgr.set_antileech_config(&serde_json::json!({"sources": []}))
+            .unwrap();
+        let cfg = mgr.seed_antileech_defaults(&seed).unwrap();
+        assert_eq!(cfg["sources"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

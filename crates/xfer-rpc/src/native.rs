@@ -378,6 +378,11 @@ impl NativeDispatcher {
                 options.remove("token");
                 e.set_antileech_config(&Value::Object(options))
             }
+            "bt.seedAntiLeech" => {
+                let mut options = obj.clone();
+                options.remove("token");
+                e.seed_antileech_defaults(&Value::Object(options))
+            }
             "bt.refreshAntiLeech" => {
                 let id = obj.get("id").and_then(Value::as_str).map(String::from);
                 let mgr = e.clone();
