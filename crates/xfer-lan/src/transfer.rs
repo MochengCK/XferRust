@@ -114,6 +114,11 @@ async fn receive_one(
     let name = sanitize_name(&offer.name);
     // 接收目录在这个任务开始时定下：中途改设置不影响已经在传的文件
     let recv_dir = svc.recv_dir();
+    // 目录按需创建：服务启动时不建空目录（见 LanService::start）。
+    if let Err(e) = tokio::fs::create_dir_all(&recv_dir).await {
+        reject(&mut writer, "接收端无法创建目录").await;
+        return Err(format!("创建接收目录 {} 失败：{e}", recv_dir.display()));
+    }
     // ---- 落盘准备：先建 .part，建不出来就拒绝（不要先 accept 再失败）----
     let (part_path, reserved_final) = reserve_pair(&recv_dir, &name);
     let mut file = match File::create(&part_path).await {

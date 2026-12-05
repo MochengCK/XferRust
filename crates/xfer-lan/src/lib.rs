@@ -152,7 +152,8 @@ impl LanService {
         let recv_dir = config
             .recv_dir
             .unwrap_or_else(|| config.download_dir.join(RECV_DIR_NAME));
-        tokio::fs::create_dir_all(&recv_dir).await?;
+        // 不在服务启动时创建接收目录：互传可能在设置里长期开启，但只有真正
+        // 收到文件时才需要这个目录，启动即建空目录会污染下载目录。
         std::fs::create_dir_all(&config.data_dir)?;
         let device = device::Device::load_or_create(&config.data_dir, config.device_name.as_deref())?;
         let restored_tasks = tasks::load(&config.data_dir);
