@@ -386,11 +386,15 @@ impl NativeDispatcher {
             "bt.refreshAntiLeech" => {
                 let id = obj.get("id").and_then(Value::as_str).map(String::from);
                 let mgr = e.clone();
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(mgr.refresh_antileech(id.as_deref()))
-                })
-                .map(|n| json!({"refreshed": n, "totalEntries": e.antileech_total_entries()}))
+                // 先同步校验（没有启用源 / 指定源不存在）→ 立刻给调用方明确错误；
+                // 真正抓取放后台：两条内置名单动辄几十秒，不能把 RPC 挂住。
+                mgr.check_antileech_refreshable(id.as_deref())?;
+                mgr.begin_antileech_refresh();
+                let refresh_mgr = mgr.clone();
+                tokio::spawn(async move {
+                    refresh_mgr.run_antileech_refresh(id.as_deref()).await;
+                });
+                Ok(json!({"started": true}))
             }
             "engine.shutdown" | "engine.forceShutdown" => {
                 e.shutdown();

@@ -40,6 +40,18 @@ pub type EngineEvent = (String, String);
 /// 内存中保留的停止结果条数上限。
 const MAX_RESULTS: usize = 1000;
 
+/// 反吸血订阅"刷新中"计数的释放守卫：
+/// 与 `begin_antileech_refresh` 配对使用，成功、报错、panic 等所有退出路径
+/// 都会把计数减一，UI 不会永久停在刷新中；用计数而不是布尔值，
+/// 手动刷新与定时刷新重叠时也不会被先结束的那个误清。
+struct AntiLeechRefreshFlag<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for AntiLeechRefreshFlag<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// HTTP 分片下载默认参数（前端未配置时的引擎默认）。
 /// 连接数取 split 与 max-connection-per-server 的较小者。
 /// 导出给 TUI 设置页用于直接显示默认值。
@@ -388,6 +400,10 @@ pub struct TaskManager {
     /// 可能同时到达，重复抓取同一 URL 既浪费流量，也会让「临时文件 +
     /// rename」互相踩（后到的 rename 找不到已被前一个移走的临时文件）。
     antileech_refresh_lock: tokio::sync::Mutex<()>,
+    /// 正在进行的反吸血订阅刷新数：手动刷新改为后台执行后，
+    /// 前端靠它轮询"什么时候结束"，避免 RPC 长时间挂起。
+    /// 用计数是因为手动与定时刷新可能重叠。
+    antileech_refreshing: std::sync::atomic::AtomicUsize,
     events: broadcast::Sender<EngineEvent>,
     /// HTTP 客户端（按 `user-agent` / `all-proxy` 全局选项构建，变更时重建）。
     client: std::sync::RwLock<reqwest::Client>,
@@ -468,6 +484,7 @@ impl TaskManager {
             antileech_kick: Notify::new(),
             antileech_snapshot: Mutex::new(Arc::new(AntiLeechSnapshot::default())),
             antileech_refresh_lock: tokio::sync::Mutex::new(()),
+            antileech_refreshing: std::sync::atomic::AtomicUsize::new(0),
             events: tx,
             client: std::sync::RwLock::new(xfer_http::build_client()),
             client_sig: Mutex::new(None),
@@ -4227,6 +4244,7 @@ impl TaskManager {
             "enabled": inner.anti_leech_enabled,
             "intervalSec": inner.anti_leech_interval_sec,
             "totalEntries": total,
+            "refreshing": self.antileech_refreshing.load(Ordering::Relaxed) > 0,
             "sources": inner.anti_leech_sources,
             "rules": inner.anti_leech_rules,
         })
@@ -4401,7 +4419,44 @@ impl TaskManager {
                 "没有启用的反吸血订阅源".to_string()
             });
         }
+        // 在等串行锁之前就计数：RPC 已返回"已开始"，前端轮询要能立刻看到进度
+        self.begin_antileech_refresh();
+        let _refreshing = AntiLeechRefreshFlag(&self.antileech_refreshing);
         self.refresh_antileech_targets(targets).await
+    }
+
+    /// 后台刷新任务入队前同步计数：
+    /// 手动刷新已返回"已开始"、后台任务还没被调度时，前端轮询也能立刻看到进度。
+    pub fn begin_antileech_refresh(&self) {
+        self.antileech_refreshing.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// RPC 手动刷新的后台任务体：无论成功、失败还是提前返回，
+    /// 结束都会清掉"刷新中"标志（Drop 守卫）。
+    pub async fn run_antileech_refresh(&self, id: Option<&str>) {
+        let _refreshing = AntiLeechRefreshFlag(&self.antileech_refreshing);
+        if let Err(err) = self.refresh_antileech(id).await {
+            tracing::warn!(error = %err, "反吸血订阅刷新失败");
+        }
+    }
+
+    /// 手动刷新前的同步校验：没有可刷新的源时立刻报错，
+    /// 真正的联网抓取交给后台任务（RPC 立即返回，不再挂住前端）。
+    pub fn check_antileech_refreshable(&self, id: Option<&str>) -> Result<(), String> {
+        let has = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .anti_leech_sources
+                .iter()
+                .any(|s| s.enabled && id.map_or(true, |want| want == s.id))
+        };
+        if has {
+            Ok(())
+        } else if id.is_some() {
+            Err("订阅源不存在或未启用".to_string())
+        } else {
+            Err("没有启用的反吸血订阅源".to_string())
+        }
     }
 
     /// 只刷新到期的源（定时 tick 用）。
@@ -4429,6 +4484,8 @@ impl TaskManager {
         if targets.is_empty() {
             return Ok(0);
         }
+        self.begin_antileech_refresh();
+        let _refreshing = AntiLeechRefreshFlag(&self.antileech_refreshing);
         self.refresh_antileech_targets(targets).await
     }
 
