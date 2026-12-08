@@ -6242,13 +6242,16 @@ async fn try_uri(
 
     task.mark_uri_used(uri_idx);
 
-    // 总长度回填
+    // 总长度回填 + 记录这次探测得到的 Range 能力。
+    // 界面靠 acceptsRanges 给出确定的"能不能断点续传"，所以只要探测过就写死，
+    // 不看全局 continue 开关（那是"我们愿不愿意续"，不是"服务器收不收"）。
     {
         let mut sh = task.shared.lock().unwrap();
         if let Some(t) = probe.total_len {
             sh.total_len = Some(t);
             sh.file_len = t;
         }
+        sh.accepts_ranges = Some(probe.accepts_ranges);
     }
 
     let path = mgr.resolve_path(task, &probe);
@@ -6297,6 +6300,9 @@ async fn try_uri(
             // 被忽略），回退单连接时强制从头下载，避免再次落入同样的陷阱。
             Err(xfer_http::HttpError::NotSplittable(msg)) => {
                 force_fresh = true;
+                // 探测声称支持 Range、区间请求却被忽略：以**实际行为**为准，
+                // 界面据此显示"服务器未返回 Range"（不能续传）。
+                task.shared.lock().unwrap().accepts_ranges = Some(false);
                 tracing::info!(gid = %task.gid, reason = %msg, "服务器不支持分段，回退单连接");
             }
             Err(e) => {

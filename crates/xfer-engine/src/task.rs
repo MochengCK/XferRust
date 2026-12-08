@@ -233,6 +233,10 @@ pub struct TaskShared {
     /// 当前活跃连接数（HTTP 分片连接 / BT peer 数）。
     pub connections: usize,
     pub file_len: u64,
+    /// 服务器是否接受 Range 请求（HTTP 任务的探测结果）。
+    /// `None` = 与服务器无关（BT / ED2K）或还没探测过；`Some(false)` 表示
+    /// 服务器忽略了区间请求，界面据此告诉用户"不能断点续传"。
+    pub accepts_ranges: Option<bool>,
     pub path: Option<PathBuf>,
     pub filename: Option<String>,
     pub error_code: i64,
@@ -405,6 +409,7 @@ impl Task {
                 uploaded: 0,
                 connections: 0,
                 file_len: 0,
+                accepts_ranges: None,
                 path: None,
                 filename: None,
                 error_code: 0,
@@ -481,6 +486,7 @@ impl Task {
                 uploaded: 0,
                 connections: 0,
                 file_len: total,
+                accepts_ranges: None,
                 path: None,
                 filename: Some(name),
                 error_code: 0,
@@ -552,6 +558,7 @@ impl Task {
                 uploaded: 0,
                 connections: 0,
                 file_len: 0,
+                accepts_ranges: None,
                 path: None,
                 filename: display_name,
                 error_code: 0,
@@ -764,6 +771,8 @@ pub struct TaskSnapshot {
     pub uploaded: u64,
     pub connections: usize,
     pub file_len: u64,
+    /// 服务器是否接受 Range（`None` = 与服务器无关 / 未探测，见 TaskShared）
+    pub accepts_ranges: Option<bool>,
     pub path: String,
     pub dir: String,
     /// 任务显示名（HTTP 为文件名；磁力为 magnet dn / 种子 name）。
@@ -797,6 +806,7 @@ pub fn snapshot(task: &Task) -> TaskSnapshot {
         uploaded,
         connections,
         file_len: sh.file_len,
+        accepts_ranges: sh.accepts_ranges,
         path: sh
             .path
             .as_ref()
@@ -1130,6 +1140,9 @@ pub fn status_json(task: &Task) -> Value {
     );
     // 本次启动从磁盘已有文件继承并校验通过的大小（普通新任务为 0）
     m.insert("verifiedLength".into(), json!(verified_total.to_string()));
+    // 服务器是否接受 Range（断点续传能力）：null = 与服务器无关（BT / ED2K）
+    // 或还没探测过，界面据此决定是给确定结论还是"由服务器决定"。
+    m.insert("acceptsRanges".into(), json!(s.accepts_ranges));
     m.insert("uploadLength".into(), json!(s.uploaded.to_string()));
     m.insert("downloadSpeed".into(), json!(s.download_speed.to_string()));
     m.insert("uploadSpeed".into(), json!(s.upload_speed.to_string()));
@@ -1316,6 +1329,7 @@ pub fn status_json_native(task: &Task) -> Value {
             "totalLength": verify_total,
         },
         "filename": s.filename,
+        "acceptsRanges": s.accepts_ranges,
         "uploadLength": s.uploaded,
         "downloadSpeed": s.download_speed,
         "uploadSpeed": s.upload_speed,

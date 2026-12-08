@@ -366,6 +366,11 @@ async fn pause_then_resume_via_range() {
     }
     assert!(completed_at_pause > 0, "下载应已开始推进");
 
+    // 探测到的 Range 能力必须透出到 tellStatus（界面据此显示
+    // 「断点续传：支持」而不是含糊的"由服务器决定"）。
+    let st = status(&mgr, &gid);
+    assert_eq!(st["acceptsRanges"], json!(true), "测试服务器支持 Range，acceptsRanges 应为 true");
+
     mgr.pause(&parse_gid(&gid)).unwrap();
     let st = wait_status(&mgr, &gid, "paused", Duration::from_secs(5)).await;
     let paused_len: u64 = st["completedLength"].as_str().unwrap().parse().unwrap();
