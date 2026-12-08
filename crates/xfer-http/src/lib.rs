@@ -655,6 +655,7 @@ pub async fn download_with(
         }
         attempt_bytes = 0;
         let mut req = apply_headers(client.get(url), headers);
+        let attempt_started = std::time::Instant::now();
         if pos > 0 {
             req = req.header("Range", format!("bytes={pos}-"));
         }
@@ -706,6 +707,10 @@ pub async fn download_with(
         let mut skip = if partial { 0 } else { pos };
         let mut stream = resp.bytes_stream();
         let mut gap_deadline = tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT;
+        // 本连接见过的最长块间隔：静默阈值随它放宽（见 [`idle_timeout`]）
+        let mut learned_gap = std::time::Duration::ZERO;
+        // 首包等待也算一次块间隔（见 idle_timeout 的说明）
+        let mut last_chunk_at: Option<std::time::Instant> = Some(attempt_started);
         loop {
             // 取消优先：服务器静默时靠 select 立即感知暂停（不等静默阈值）
             let chunk = tokio::select! {
@@ -738,7 +743,15 @@ pub async fn download_with(
             if chunk.is_empty() {
                 continue;
             }
-            gap_deadline = tokio::time::Instant::now() + READ_IDLE_TIMEOUT;
+            let now_std = std::time::Instant::now();
+            if let Some(prev) = last_chunk_at {
+                let gap = now_std.duration_since(prev).min(MAX_LEARNED_GAP);
+                if gap > learned_gap {
+                    learned_gap = gap;
+                }
+            }
+            last_chunk_at = Some(now_std);
+            gap_deadline = tokio::time::Instant::from_std(now_std + idle_timeout(learned_gap));
             if skip > 0 {
                 // 服务器整文件重发（忽略 Range）：前缀已在盘上，丢弃即可
                 let n = skip.min(chunk.len() as u64);
@@ -802,6 +815,25 @@ const MAX_CONN_ATTEMPTS: u32 = 3;
 const MIN_ATTEMPT_PROGRESS: u64 = 1024;
 /// 单连接路径的静默阈值：与分片路径同取 3s（见 `split` 模块同名常量）。
 const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// 块间隔学习上限 / 放宽后的静默上限（与 `split::idle_timeout` 同一套口径）。
+const MAX_LEARNED_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 读静默阈值：基础 3s，随本连接见过的最长块间隔放宽到 3 倍（上限 30s）。
+///
+/// 一刀切 3s 会把"每块间隔几秒"的**健康但慢**服务器反复掐断 —— 每次都
+/// 重新付请求往返 + 服务端首包时间，越慢的源被惩罚得越狠（实测 4s 一块的
+/// 服务器：3s 固定阈值下 64 KB/6s，放宽后 64 KB/4s，正好跟上它的节奏）。
+/// 有进展就说明连接活着，阈值跟着它的节奏走；连续无进展仍由 `stall_retry`
+/// 收敛（放大的只是"等待多久才算僵死"，不是失败预算）。
+///
+/// 分片路径 `split::idle_timeout` 是同一套口径（两处常量与算法必须同步改，
+/// 否则同一个慢服务器在单连接/分片两种模式下行为不一致）。
+fn idle_timeout(learned_gap: std::time::Duration) -> std::time::Duration {
+    READ_IDLE_TIMEOUT
+        .max(learned_gap.saturating_mul(3))
+        .min(MAX_READ_IDLE_TIMEOUT)
+}
 /// 单连接路径的首字节上限（建连/TLS/服务端首包）。
 const FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -905,6 +937,21 @@ mod tests {
 
     fn cd(value: &str) -> Option<String> {
         filename_from_content_disposition(value)
+    }
+
+    /// 静默阈值随"见过的最长块间隔"放宽，但永远 ≥3s、≤30s。
+    ///
+    /// 这条是给"慢而活着的服务器"兜底的：4s 一块的源，阈值必须是 12s
+    /// 才不会把连接掐断（固定 3s 时实测 64 KB/6s，放宽后 64 KB/4s）。
+    #[test]
+    fn idle_timeout_scales_with_learned_gap() {
+        use std::time::Duration;
+        assert_eq!(idle_timeout(Duration::ZERO), Duration::from_secs(3));
+        assert_eq!(idle_timeout(Duration::from_millis(500)), Duration::from_secs(3));
+        assert_eq!(idle_timeout(Duration::from_secs(2)), Duration::from_secs(6));
+        assert_eq!(idle_timeout(Duration::from_secs(4)), Duration::from_secs(12));
+        // 学习值在调用方被 MAX_LEARNED_GAP 夹住，这里再验一次总上限
+        assert_eq!(idle_timeout(Duration::from_secs(60)), Duration::from_secs(30));
     }
 
     #[test]

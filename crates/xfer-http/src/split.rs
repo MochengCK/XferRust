@@ -71,6 +71,29 @@ const ENDGAME_MIN_SPLIT: u64 = 64 * 1024;
 /// 见 [`MAX_SHORT_READS`]），因此阈值该取"明显异常"的量级（3s），
 /// 而不是"确定死亡"的量级。
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 单个块间隔的**学习上限**：再慢也就当 10s 一块，避免某个卡顿把阈值顶到无穷。
+const MAX_LEARNED_GAP: Duration = Duration::from_secs(10);
+
+/// 放宽后的静默阈值上限（= 3 倍学习上限）。僵死连接最迟 30s 被发现。
+const MAX_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 读静默阈值：基础 3s，随「本连接见过的最长块间隔」放宽到它的 3 倍。
+///
+/// 为什么不能一刀切 3s：不少镜像/网盘是"每块间隔好几秒"地吐数据（不是
+/// 僵死）。固定 3s 会把这种**健康但慢**的连接反复掐断重连，每次重连都要
+/// 重新付一个请求往返 + 服务端首包时间 —— 实测 4 秒一块的服务器上，
+/// 进度是 64 KB/6s（断开-重连白等 2s），阈值跟着节奏放宽后是 64 KB/4s，
+/// 正好跑满它的上限。有进展就说明连接活着，阈值应当跟着它的节奏放宽；
+/// 连续无进展仍由 `stall_retry` 收敛（放大的只是"多久算僵死"，不是预算）。
+///
+/// 单连接路径 `crate::idle_timeout` 是同一套口径（两处必须同步改）。
+fn idle_timeout(learned_gap: Duration) -> Duration {
+    READ_IDLE_TIMEOUT
+        .max(learned_gap.saturating_mul(3))
+        .min(MAX_READ_IDLE_TIMEOUT)
+}
+
 /// 首字节等待上限：请求发出（含建连/TLS/服务端思考）到响应体首块的
 /// 允许时长。与读空闲分开取值：请求刚发出时尚未证明连接有问题，
 /// 给足建连与首包时间；一旦开始出数据，间隙判据收紧到 3s。
@@ -1956,6 +1979,11 @@ async fn run_segment(
     // 生成首块"是正常行为；"接受请求后一直不吭声"的僵死则由段租约在
     // 4s 内换人，不靠这条超时兜着）。
     let mut gap_deadline = tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT;
+    // 本连接见过的最长块间隔：静默阈值随它放宽（见 [`idle_timeout`]）
+    let mut learned_gap = Duration::ZERO;
+    // 首块的等待时间也算一次"块间隔"：慢服务器连首包都要几秒，若不学习它，
+    // 第一块之后的 3s 阈值照样会把连接掐断（每次重连又白等一个首包）。
+    let mut last_chunk_at: Option<Instant> = Some(t_request_start);
     loop {
         let chunk = tokio::select! {
             biased;
@@ -1975,7 +2003,16 @@ async fn run_segment(
         if chunk.is_empty() {
             continue;
         }
-        gap_deadline = tokio::time::Instant::now() + READ_IDLE_TIMEOUT;
+        // 记录块间隔并据此放宽静默阈值：慢而活着的连接不再被反复掐断。
+        let now = Instant::now();
+        if let Some(prev) = last_chunk_at {
+            let gap = now.duration_since(prev).min(MAX_LEARNED_GAP);
+            if gap > learned_gap {
+                learned_gap = gap;
+            }
+        }
+        last_chunk_at = Some(now);
+        gap_deadline = tokio::time::Instant::from_std(now + idle_timeout(learned_gap));
         let end = end_shared.load(Ordering::Acquire);
         let pos = from + sent;
         if pos >= end {
