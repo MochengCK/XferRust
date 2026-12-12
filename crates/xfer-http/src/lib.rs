@@ -68,6 +68,11 @@ pub fn build_client_with(
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::default())
+        // 不让 reqwest 在跟随重定向时用“上一跳 URL”覆盖任务级 Referer：
+        // B 站签名直链会 302 到另一台 CDN 主机，最终主机校验的是页面
+        // Referer，被覆盖成 CDN 自身地址后会直接 403。关掉自动 Referer 后
+        // 调用方下发的 Referer 会原样带到每一跳。
+        .referer(false)
         .tcp_nodelay(true);
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
         if let Ok(mut pr) = reqwest::Proxy::all(p) {
