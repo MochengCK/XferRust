@@ -1171,21 +1171,36 @@ impl AutoBanReason {
     }
 }
 
-/// 只下不上：至少连了这么久、从对端下了这么多、上传仍是 0 才判。
-const LEECH_MIN_SECS: u64 = 240;
-const LEECH_MIN_DOWN_BYTES: u64 = 8 * 1024 * 1024;
-const LEECH_BAN: Duration = Duration::from_secs(30 * 60);
-/// 僵尸连接：两个方向都没有字节持续这么久。
-const DEAD_MIN_SECS: u64 = 180;
-const DEAD_BAN: Duration = Duration::from_secs(15 * 60);
-/// 消息洪泛：连接 30s 以上再判，按"每分钟次数"折算。
-const FLOOD_MIN_SECS: u64 = 30;
-const FLOOD_CHOKE_PER_MIN: u64 = 12;
+
+/// 单 peer 的判定快照（在锁外做判定用）。
+struct PeerSnapshot {
+    ip: IpAddr,
+    secs: u64,
+    down: u64,
+    up: u64,
+    seed: bool,
+    peer_interested: bool,
+    we_choked: bool,
+    unchoked_for: u64,
+    choke_flips: u32,
+    keepalives: u32,
+    useful: bool,
+}
+/// 只下不上：放行上传（unchoked）持续这么久、从它下了这么多、上传仍是 0 才判。
+const LEECH_UNCHOKED_SECS: u64 = 120;
+const LEECH_MIN_DOWN_BYTES: u64 = 16 * 1024 * 1024;
+const LEECH_BAN_BASE: Duration = Duration::from_secs(15 * 60);
+/// 僵尸连接：两个方向都没有字节持续这么久，**且它手里有我们缺的片**。
+const DEAD_MIN_SECS: u64 = 300;
+const DEAD_BAN_BASE: Duration = Duration::from_secs(10 * 60);
+/// 消息洪泛：连接 2 分钟以上再判，按"每分钟次数"折算。
+const FLOOD_MIN_SECS: u64 = 120;
+const FLOOD_CHOKE_PER_MIN: u64 = 15;
 const FLOOD_KEEPALIVE_PER_MIN: u64 = 4;
-const FLOOD_BAN: Duration = Duration::from_secs(30 * 60);
-/// 反复拨号失败：累计失败次数。
-const DIAL_MIN_FAILS: u32 = 20;
-const DIAL_BAN: Duration = Duration::from_secs(60 * 60);
+const FLOOD_BAN_BASE: Duration = Duration::from_secs(20 * 60);
+/// 反复拨号失败：门槛 40 次、只短封（NAT 后的 peer 可能反过来连我们）。
+const DIAL_MIN_FAILS: u32 = 40;
+const DIAL_BAN_BASE: Duration = Duration::from_secs(10 * 60);
 
 pub struct TorrentEngine {
     /// 元数据（磁力模式在 ut_metadata 获取后从 None 变为 Some）。
@@ -1290,6 +1305,8 @@ pub struct TorrentEngine {
     /// 被封禁的对端 IP → 过期时刻（None = 永久）。封禁作用于
     /// 拨号、TCP/uTP 入站两条路径，封禁时立即断开该 IP 现有连接。
     banned: Mutex<HashMap<IpAddr, Option<Instant>>>,
+    /// 自动封禁的屡犯计数（每次自动封禁 +1，时长按它翻倍）。
+    ban_strikes: Mutex<HashMap<IpAddr, u32>>,
     /// 反吸血快照（IP 区间 + 客户端规则）。订阅刷新后整体替换（`Arc`），
     /// 读路径只取读锁做二分/前缀匹配，不写任何状态。
     /// **与 `banned` 分开存**：`banned_ips()` 只上报临时/永久封禁，
@@ -1461,6 +1478,7 @@ impl TorrentEngine {
             holepunch_successes: AtomicU64::new(0),
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
+            ban_strikes: Mutex::new(HashMap::new()),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -1540,6 +1558,7 @@ impl TorrentEngine {
             holepunch_successes: AtomicU64::new(0),
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
+            ban_strikes: Mutex::new(HashMap::new()),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -3408,70 +3427,99 @@ impl TorrentEngine {
     ///
     /// 返回这一轮新封禁的 (IP, 原因)。阈值都是**保守值**：宁可少封，
     /// 也不要把正常 peer 一起封掉（封错一个种子会直接掉速）。
-    pub fn auto_ban(&self, cfg: AutoBanConfig) -> Vec<(IpAddr, AutoBanReason)> {
+    pub fn auto_ban(&self, cfg: AutoBanConfig) -> Vec<(IpAddr, AutoBanReason, Option<Instant>)> {
         let now = Instant::now();
-        let mut out: Vec<(IpAddr, AutoBanReason)> = Vec::new();
+        let mut out: Vec<(IpAddr, AutoBanReason, Option<Instant>)> = Vec::new();
+
+        // 本任务还缺哪些片：判断"这个 peer 对我们到底有没有用"。
+        // 磁力元数据未就绪时 store 为 None（片数未知），此时不因"缺片"排除任何 peer。
+        let (ours, piece_count): (Option<PieceMap>, u32) = {
+            let store = self.store.lock().unwrap();
+            match store.as_ref() {
+                Some(st) => (Some(st.map().clone()), st.piece_count()),
+                None => (None, 0),
+            }
+        };
+        // 对端手里有没有我们缺的片：遇到第一片缺的就早退。
+        let holds_missing = |peer_have: &PieceMap| -> bool {
+            match &ours {
+                None => true,
+                Some(map) => (0..piece_count).any(|i| !map.is_set(i) && peer_have.is_set(i)),
+            }
+        };
 
         // 先在锁外收集判定所需的数据，避免持 peers 读锁时再锁 state
-        let peers: Vec<(IpAddr, u64, u64, u64, bool, bool, bool, u32, u32)> = self
+        let peers: Vec<PeerSnapshot> = self
             .peers
             .read()
             .unwrap()
             .iter()
             .map(|(addr, cell)| {
                 let st = cell.state.lock().unwrap();
-                (
-                    addr.ip(),
-                    st.connected_at.elapsed().as_secs(),
-                    cell.downloaded.load(Ordering::Relaxed),
-                    cell.uploaded.load(Ordering::Relaxed),
-                    st.is_seed,
-                    st.peer_interested,
-                    st.we_choked,
-                    st.choke_unchoke_count,
-                    st.keepalive_count,
-                )
+                PeerSnapshot {
+                    ip: addr.ip(),
+                    secs: st.connected_at.elapsed().as_secs(),
+                    down: cell.downloaded.load(Ordering::Relaxed),
+                    up: cell.uploaded.load(Ordering::Relaxed),
+                    seed: st.is_seed,
+                    peer_interested: st.peer_interested,
+                    we_choked: st.we_choked,
+                    unchoked_for: st.last_unchoke.elapsed().as_secs(),
+                    choke_flips: st.choke_unchoke_count,
+                    keepalives: st.keepalive_count,
+                    useful: holds_missing(&st.have),
+                }
             })
             .collect();
 
-        for (ip, secs, down, up, seed, peer_interested, we_choked, choke_flips, keepalives) in peers
-        {
-            if self.is_banned(&ip) {
+        for peer in peers {
+            if self.is_banned(&peer.ip) {
                 continue;
             }
-            // ① 只下不上：不是种子、我们已经在喂它（未 choke、它 interested），
-            //    它却一个字节都没回给我们 —— 典型的纯吸血。
+            // ① 只下不上：必须**已经放行上传 ≥120s**（unchoked 且此后没再 choke），
+            //    对方也还 interested——否则"上传为 0"只是因为它没被放行、没请求，不是吸血。
             if cfg.leech
-                && !seed
-                && peer_interested
-                && !we_choked
-                && secs >= LEECH_MIN_SECS
-                && down >= LEECH_MIN_DOWN_BYTES
-                && up == 0
+                && !peer.seed
+                && peer.peer_interested
+                && !peer.we_choked
+                && peer.unchoked_for >= LEECH_UNCHOKED_SECS
+                && peer.down >= LEECH_MIN_DOWN_BYTES
+                && peer.up == 0
+                && peer.useful
             {
-                self.ban_ip(ip, Some(now + LEECH_BAN));
-                out.push((ip, AutoBanReason::Leech));
+                let until = Some(now + self.ban_ttl(peer.ip, LEECH_BAN_BASE));
+                self.ban_ip(peer.ip, until);
+                out.push((peer.ip, AutoBanReason::Leech, until));
                 continue;
             }
-            // ② 僵尸连接：连上很久，两个方向都是 0 字节。
-            if cfg.dead && secs >= DEAD_MIN_SECS && down == 0 && up == 0 {
-                self.ban_ip(ip, Some(now + DEAD_BAN));
-                out.push((ip, AutoBanReason::Dead));
+            // ② 僵尸连接：连上很久、双向 0 字节，**且它手里有我们缺的片**。
+            //    没有缺失片的对端只是"暂时用不上"，不该封——后面可能还要靠它。
+            if cfg.dead
+                && peer.secs >= DEAD_MIN_SECS
+                && peer.down == 0
+                && peer.up == 0
+                && peer.useful
+            {
+                let until = Some(now + self.ban_ttl(peer.ip, DEAD_BAN_BASE));
+                self.ban_ip(peer.ip, until);
+                out.push((peer.ip, AutoBanReason::Dead, until));
                 continue;
             }
-            // ③ 消息洪泛：choke/unchoke 翻转或 keep-alive 频率异常。
-            if cfg.flood && secs >= FLOOD_MIN_SECS {
-                let per_min = |n: u32| (n as u64) * 60 / secs.max(1);
-                if per_min(choke_flips) >= FLOOD_CHOKE_PER_MIN
-                    || per_min(keepalives) >= FLOOD_KEEPALIVE_PER_MIN
+            // ③ 消息洪泛：连接满 2 分钟后才判，按"每分钟次数"折算。
+            if cfg.flood && peer.secs >= FLOOD_MIN_SECS {
+                let per_min = |n: u32| (n as u64) * 60 / peer.secs.max(1);
+                if per_min(peer.choke_flips) >= FLOOD_CHOKE_PER_MIN
+                    || per_min(peer.keepalives) >= FLOOD_KEEPALIVE_PER_MIN
                 {
-                    self.ban_ip(ip, Some(now + FLOOD_BAN));
-                    out.push((ip, AutoBanReason::Flood));
+                    let until = Some(now + self.ban_ttl(peer.ip, FLOOD_BAN_BASE));
+                    self.ban_ip(peer.ip, until);
+                    out.push((peer.ip, AutoBanReason::Flood, until));
                 }
             }
         }
 
-        // ④ 反复拨号失败：连不上还一直重试，白占连接名额。
+        // ④ 反复拨号失败：门槛 40 次、只短封。NAT 后的 peer 连不上很常见，
+        //    但它可能反过来连我们——封久了等于自己关掉一扇门。
         if cfg.dial {
             let fails: Vec<(IpAddr, u32)> = self
                 .dial_fail_stats
@@ -3482,16 +3530,28 @@ impl TorrentEngine {
                 .collect();
             for (ip, n) in fails {
                 if n >= DIAL_MIN_FAILS && !self.is_banned(&ip) {
-                    self.ban_ip(ip, Some(now + DIAL_BAN));
-                    out.push((ip, AutoBanReason::Dial));
+                    let until = Some(now + self.ban_ttl(ip, DIAL_BAN_BASE));
+                    self.ban_ip(ip, until);
+                    out.push((ip, AutoBanReason::Dial, until));
                 }
             }
         }
 
-        for (ip, reason) in &out {
+        for (ip, reason, _) in &out {
             tracing::info!(ip = %ip, reason = reason.as_str(), "反吸血：已自动封禁");
         }
         out
+    }
+
+    /// 屡犯递增：同一 IP 每被自动封一次，下次时长翻倍（上限 4 小时）。
+    ///
+    /// 首封只有 10~20 分钟，误封的代价小；反复吸血的节点几次之后就被按到几小时。
+    fn ban_ttl(&self, ip: IpAddr, base: Duration) -> Duration {
+        let mut strikes = self.ban_strikes.lock().unwrap();
+        let n = strikes.entry(ip).or_insert(0);
+        let factor = 1u32 << (*n).min(4);
+        *n = n.saturating_add(1);
+        base.saturating_mul(factor).min(Duration::from_secs(4 * 60 * 60))
     }
 
     /// 累计上传字节数（实际发出的 piece 数据）。

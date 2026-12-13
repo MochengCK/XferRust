@@ -685,17 +685,13 @@ impl TaskManager {
         let engines: Vec<Arc<TorrentEngine>> =
             self.bt_engines.lock().unwrap().values().cloned().collect();
         for engine in engines {
-            for (ip, reason) in engine.auto_ban(dims) {
-                let secs = match reason {
-                    xfer_bt::AutoBanReason::Dead => 15 * 60,
-                    xfer_bt::AutoBanReason::Dial => 60 * 60,
-                    _ => 30 * 60,
-                };
+            for (ip, reason, until) in engine.auto_ban(dims) {
+                // 过期时刻由引擎给出（含"屡犯翻倍"），这里照抄，避免两处时长口径漂移
                 let mut inner = self.inner.lock().unwrap();
                 inner.bt_bans.insert(
                     ip,
                     BtBanEntry {
-                        expires: Some(Instant::now() + Duration::from_secs(secs)),
+                        expires: until,
                         manual: false,
                         reason: reason.as_str(),
                     },
