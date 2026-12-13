@@ -165,8 +165,12 @@ async fn failing_source_does_not_break_good_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 总开关已移除（2026-12-13）：`enabled` 收下即忽略，快照不会被清空。
+///
+/// 这条用例锁住"旧客户端的 enabled 字段不再改变任何东西"——曾经传入
+/// `enabled: false` 会把订阅快照整体清空、重新打开再从缓存恢复。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn toggle_off_clears_snapshot_and_toggle_on_restores_from_cache() {
+async fn legacy_enabled_field_no_longer_clears_snapshot() {
     let dir = temp_dir("toggle");
     let srv = start_server().await;
     // 公网地址：私网/回环在解析阶段会被剔除，不能用作计数夹具
@@ -180,15 +184,10 @@ async fn toggle_off_clears_snapshot_and_toggle_on_restores_from_cache() {
     manager
         .set_antileech_config(&serde_json::json!({ "enabled": false }))
         .unwrap();
-    assert_eq!(manager.antileech_total_entries(), 0, "关闭后应清空快照");
-
-    manager
-        .set_antileech_config(&serde_json::json!({ "enabled": true }))
-        .unwrap();
     assert_eq!(
         manager.antileech_total_entries(),
         2,
-        "重新打开后应从本地缓存恢复"
+        "总开关已移除，enabled:false 不应清空快照"
     );
 
     srv.stop();
