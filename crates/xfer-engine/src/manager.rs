@@ -677,11 +677,12 @@ impl TaskManager {
     fn run_auto_ban_tick(&self) {
         let dims = {
             let inner = self.inner.lock().unwrap();
-            if !inner.anti_leech_enabled {
-                return;
-            }
             inner.auto_ban_dims
         };
+        // 四个维度全不勾 = 不做行为拦截
+        if !(dims.leech || dims.dead || dims.flood || dims.dial) {
+            return;
+        }
         let engines: Vec<Arc<TorrentEngine>> =
             self.bt_engines.lock().unwrap().values().cloned().collect();
         for engine in engines {
@@ -4229,18 +4230,13 @@ impl TaskManager {
 
     /// 从本地缓存重建快照（不联网）：启动、配置变更与刷新结束后调用。
     fn rebuild_antileech_snapshot(&self) -> Arc<AntiLeechSnapshot> {
-        let (enabled, sources, rules) = {
+        // 2026-12-14：总开关移除 —— 规则表里启用的规则始终生效，
+        // 四条规则全空 = 不按客户端拦截（IP 名单早已不参与）。
+        let (sources, rules) = {
             let inner = self.inner.lock().unwrap();
-            (
-                inner.anti_leech_enabled,
-                inner.anti_leech_sources.clone(),
-                inner.anti_leech_rules.clone(),
-            )
+            (inner.anti_leech_sources.clone(), inner.anti_leech_rules.clone())
         };
-        let snapshot = if !enabled {
-            // 总开关关闭：下发空快照 = 立即放行（已连接由 set_antileech 一并处理）
-            Arc::new(AntiLeechSnapshot::default())
-        } else {
+        let snapshot = {
             let dir = self.antileech_cache_dir();
             let mut lists: Vec<ParsedList> = Vec::new();
             for source in sources.iter().filter(|s| s.enabled) {
@@ -4297,7 +4293,8 @@ impl TaskManager {
         let inner = self.inner.lock().unwrap();
         let total = self.antileech_snapshot.lock().unwrap().ips.len();
         json!({
-            "enabled": inner.anti_leech_enabled,
+            // 总开关已移除：恒为 true，真正的开关是下面四个维度
+            "enabled": true,
             "intervalSec": inner.anti_leech_interval_sec,
             "totalEntries": total,
             "refreshing": self.antileech_refreshing.load(Ordering::Relaxed) > 0,
@@ -4314,15 +4311,9 @@ impl TaskManager {
             return Err("options 必须是对象".into());
         };
         let mut sources_changed = false;
-        let mut enabled_changed = false;
         {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
-                if inner.anti_leech_enabled != enabled {
-                    inner.anti_leech_enabled = enabled;
-                    enabled_changed = true;
-                }
-            }
+            // `enabled` 已废弃：接受但忽略（保留字段是为了旧客户端不报错）
             for (key, field) in [
                 ("leech", 0),
                 ("dead", 1),
@@ -4465,7 +4456,7 @@ impl TaskManager {
             inner.anti_leech_seeded = true;
         }
         self.rebuild_antileech_and_apply();
-        if sources_changed || enabled_changed {
+        if sources_changed {
             // 新增/启用来源（或重新打开开关）时让后台按 TTL 立即检查一次：
             // 新来源 last_updated = 0，会被判为到期并立刻拉取
             self.antileech_kick.notify_one();
