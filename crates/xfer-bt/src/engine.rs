@@ -3419,6 +3419,16 @@ impl TorrentEngine {
         false
     }
 
+    /// peer_id 是否命中反吸血客户端规则（默认规则表为空，用户自己加的才生效）。
+    fn antileech_blocks_peer_id(&self, peer_id: &[u8]) -> bool {
+        self.antileech.read().unwrap().blocks_peer_id(peer_id)
+    }
+
+    /// 扩展握手自报的客户端名是否命中规则。
+    fn antileech_blocks_client_name(&self, name: &str) -> bool {
+        self.antileech.read().unwrap().blocks_client_name(name)
+    }
+
     // ------------------------------------------------------------------
     // 实时反吸血：按行为判定，命中即封（不看任何预设 IP 名单）
     // ------------------------------------------------------------------
@@ -4508,6 +4518,12 @@ impl TorrentEngine {
             st.dht_enabled = supports_dht(&peer_hs.reserved);
         }
 
+        // 客户端规则：peer_id 前缀命中就在任何数据交换前断开（IP 名单不再参与）。
+        if self.antileech_blocks_peer_id(&peer_hs.peer_id.0) {
+            tracing::info!(peer = %addr, "反吸血：peer_id 命中客户端规则，断开");
+            return Err("客户端标识命中反吸血规则".into());
+        }
+
         // 注意：tracing 字段中不能多次 lock 同一个 Mutex（参数临时值存活到语句末尾，重入死锁），
         // 先块内取出快照再记录。
         let (fast_ext, ext_msg, dht_enabled) = {
@@ -5221,7 +5237,15 @@ impl TorrentEngine {
                     if let Some(Value::Bytes(ver)) = d.get(b"v".as_slice()) {
                         let s = String::from_utf8_lossy(ver).trim().to_string();
                         if !s.is_empty() {
+                            let blocked = self.antileech_blocks_client_name(&s);
                             cell.state.lock().unwrap().client_version = Some(s);
+                            if blocked {
+                                tracing::info!(
+                                    peer = %cell.addr,
+                                    "反吸血：客户端名命中规则，断开"
+                                );
+                                cell.kill.cancel();
+                            }
                         }
                     }
                     // 解析 "m" 字典获取对端 ut_pex / ut_metadata ext_id
