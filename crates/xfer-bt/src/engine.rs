@@ -1131,6 +1131,62 @@ fn cap_per_addr_map<K, V>(m: &mut HashMap<K, V>) {
     }
 }
 
+/// 自动封禁维度开关（来自设置页，四个维度各自独立）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AutoBanConfig {
+    /// 只下不上（纯吸血）
+    pub leech: bool,
+    /// 僵尸连接（连上不动）
+    pub dead: bool,
+    /// 消息洪泛
+    pub flood: bool,
+    /// 反复拨号失败
+    pub dial: bool,
+}
+
+impl Default for AutoBanConfig {
+    fn default() -> Self {
+        Self { leech: true, dead: true, flood: true, dial: true }
+    }
+}
+
+/// 自动封禁原因（写进封禁名单，任务详情的节点表按它显示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoBanReason {
+    Leech,
+    Dead,
+    Flood,
+    Dial,
+}
+
+impl AutoBanReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoBanReason::Leech => "leech",
+            AutoBanReason::Dead => "dead",
+            AutoBanReason::Flood => "flood",
+            AutoBanReason::Dial => "dial",
+        }
+    }
+}
+
+/// 只下不上：至少连了这么久、从对端下了这么多、上传仍是 0 才判。
+const LEECH_MIN_SECS: u64 = 240;
+const LEECH_MIN_DOWN_BYTES: u64 = 8 * 1024 * 1024;
+const LEECH_BAN: Duration = Duration::from_secs(30 * 60);
+/// 僵尸连接：两个方向都没有字节持续这么久。
+const DEAD_MIN_SECS: u64 = 180;
+const DEAD_BAN: Duration = Duration::from_secs(15 * 60);
+/// 消息洪泛：连接 30s 以上再判，按"每分钟次数"折算。
+const FLOOD_MIN_SECS: u64 = 30;
+const FLOOD_CHOKE_PER_MIN: u64 = 12;
+const FLOOD_KEEPALIVE_PER_MIN: u64 = 4;
+const FLOOD_BAN: Duration = Duration::from_secs(30 * 60);
+/// 反复拨号失败：累计失败次数。
+const DIAL_MIN_FAILS: u32 = 20;
+const DIAL_BAN: Duration = Duration::from_secs(60 * 60);
+
 pub struct TorrentEngine {
     /// 元数据（磁力模式在 ut_metadata 获取后从 None 变为 Some）。
     meta: RwLock<Option<TorrentMeta>>,
@@ -3336,13 +3392,106 @@ impl TorrentEngine {
     }
 
     /// IP 是否命中反吸血订阅列表。
-    pub fn is_antileech_blocked(&self, ip: &IpAddr) -> bool {
-        self.antileech.read().unwrap().blocks_ip(ip)
+    ///
+    /// 2026-12-13：预设 IP 订阅名单**不再参与拦截**——大段 IP 会把正常 peer
+    /// 一起拒掉（用户实测开启后 13MB/s 掉到 2MB/s）。反吸血改为运行时按行为
+    /// 判定（见 [`TorrentEngine::auto_ban`]），此函数保留只为兼容既有调用点。
+    pub fn is_antileech_blocked(&self, _ip: &IpAddr) -> bool {
+        false
     }
 
-    /// peer_id 是否命中反吸血客户端规则。
-    fn antileech_blocks_peer_id(&self, peer_id: &[u8]) -> bool {
-        self.antileech.read().unwrap().blocks_peer_id(peer_id)
+    // ------------------------------------------------------------------
+    // 实时反吸血：按行为判定，命中即封（不看任何预设 IP 名单）
+    // ------------------------------------------------------------------
+
+    /// 扫描全部 peer 与拨号失败记录，按已开启的维度判定并**立即封禁**。
+    ///
+    /// 返回这一轮新封禁的 (IP, 原因)。阈值都是**保守值**：宁可少封，
+    /// 也不要把正常 peer 一起封掉（封错一个种子会直接掉速）。
+    pub fn auto_ban(&self, cfg: AutoBanConfig) -> Vec<(IpAddr, AutoBanReason)> {
+        let now = Instant::now();
+        let mut out: Vec<(IpAddr, AutoBanReason)> = Vec::new();
+
+        // 先在锁外收集判定所需的数据，避免持 peers 读锁时再锁 state
+        let peers: Vec<(IpAddr, u64, u64, u64, bool, bool, bool, u32, u32)> = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(addr, cell)| {
+                let st = cell.state.lock().unwrap();
+                (
+                    addr.ip(),
+                    st.connected_at.elapsed().as_secs(),
+                    cell.downloaded.load(Ordering::Relaxed),
+                    cell.uploaded.load(Ordering::Relaxed),
+                    st.is_seed,
+                    st.peer_interested,
+                    st.we_choked,
+                    st.choke_unchoke_count,
+                    st.keepalive_count,
+                )
+            })
+            .collect();
+
+        for (ip, secs, down, up, seed, peer_interested, we_choked, choke_flips, keepalives) in peers
+        {
+            if self.is_banned(&ip) {
+                continue;
+            }
+            // ① 只下不上：不是种子、我们已经在喂它（未 choke、它 interested），
+            //    它却一个字节都没回给我们 —— 典型的纯吸血。
+            if cfg.leech
+                && !seed
+                && peer_interested
+                && !we_choked
+                && secs >= LEECH_MIN_SECS
+                && down >= LEECH_MIN_DOWN_BYTES
+                && up == 0
+            {
+                self.ban_ip(ip, Some(now + LEECH_BAN));
+                out.push((ip, AutoBanReason::Leech));
+                continue;
+            }
+            // ② 僵尸连接：连上很久，两个方向都是 0 字节。
+            if cfg.dead && secs >= DEAD_MIN_SECS && down == 0 && up == 0 {
+                self.ban_ip(ip, Some(now + DEAD_BAN));
+                out.push((ip, AutoBanReason::Dead));
+                continue;
+            }
+            // ③ 消息洪泛：choke/unchoke 翻转或 keep-alive 频率异常。
+            if cfg.flood && secs >= FLOOD_MIN_SECS {
+                let per_min = |n: u32| (n as u64) * 60 / secs.max(1);
+                if per_min(choke_flips) >= FLOOD_CHOKE_PER_MIN
+                    || per_min(keepalives) >= FLOOD_KEEPALIVE_PER_MIN
+                {
+                    self.ban_ip(ip, Some(now + FLOOD_BAN));
+                    out.push((ip, AutoBanReason::Flood));
+                }
+            }
+        }
+
+        // ④ 反复拨号失败：连不上还一直重试，白占连接名额。
+        if cfg.dial {
+            let fails: Vec<(IpAddr, u32)> = self
+                .dial_fail_stats
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(addr, (tcp, utp, _))| (addr.ip(), tcp + utp))
+                .collect();
+            for (ip, n) in fails {
+                if n >= DIAL_MIN_FAILS && !self.is_banned(&ip) {
+                    self.ban_ip(ip, Some(now + DIAL_BAN));
+                    out.push((ip, AutoBanReason::Dial));
+                }
+            }
+        }
+
+        for (ip, reason) in &out {
+            tracing::info!(ip = %ip, reason = reason.as_str(), "反吸血：已自动封禁");
+        }
+        out
     }
 
     /// 累计上传字节数（实际发出的 piece 数据）。
@@ -4299,12 +4448,6 @@ impl TorrentEngine {
             st.dht_enabled = supports_dht(&peer_hs.reserved);
         }
 
-        // 反吸血：peer_id 前缀命中规则就在任何数据交换前断开。
-        if self.antileech_blocks_peer_id(&peer_hs.peer_id.0) {
-            tracing::info!(peer = %addr, "反吸血规则命中客户端（peer_id），断开");
-            return Err("客户端标识命中反吸血规则".into());
-        }
-
         // 注意：tracing 字段中不能多次 lock 同一个 Mutex（参数临时值存活到语句末尾，重入死锁），
         // 先块内取出快照再记录。
         let (fast_ext, ext_msg, dht_enabled) = {
@@ -5018,16 +5161,7 @@ impl TorrentEngine {
                     if let Some(Value::Bytes(ver)) = d.get(b"v".as_slice()) {
                         let s = String::from_utf8_lossy(ver).trim().to_string();
                         if !s.is_empty() {
-                            let blocked = self.antileech.read().unwrap().blocks_client_name(&s);
                             cell.state.lock().unwrap().client_version = Some(s);
-                            // 反吸血：扩展握手自报的客户端名命中规则 → 断开
-                            if blocked {
-                                tracing::info!(
-                                    peer = %cell.addr,
-                                    "反吸血规则命中客户端（名称），断开"
-                                );
-                                cell.kill.cancel();
-                            }
                         }
                     }
                     // 解析 "m" 字典获取对端 ut_pex / ut_metadata ext_id

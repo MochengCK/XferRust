@@ -254,6 +254,8 @@ struct Inner {
     /// 内置源/规则是否已注入：只在**首次**（旧会话无该标记）注入，
     /// 用户删光后不再补回。
     anti_leech_seeded: bool,
+    /// 实时检测维度（四个维度各自独立开关）。
+    auto_ban_dims: xfer_bt::AutoBanConfig,
     // 全局下载限速不再用共享令牌桶承载：每个任务持有自己的限速器，
     // rate 由 apply_task_rate_limits 按 eff_limit（单任务优先，未设置跟随全局）合成同步。
 }
@@ -263,9 +265,11 @@ struct Inner {
 struct BtBanEntry {
     /// 过期时刻；None = 永久封禁。
     expires: Option<Instant>,
-    /// 是否由用户手动封禁（`task.banPeer`）。false = 来自封禁名单下发
-    /// （订阅/全量替换），用于界面区分「手动封禁」与「在封禁列表中」。
+    /// 是否由用户手动封禁（`task.banPeer`）。
     manual: bool,
+    /// 封禁原因：`manual` / `leech` / `dead` / `flood` / `dial` / `ban_list`（旧版名单）。
+    /// 任务详情的节点表按它显示"为什么被封"。
+    reason: &'static str,
 }
 
 impl BtBanEntry {
@@ -474,6 +478,7 @@ impl TaskManager {
                 anti_leech_sources: Vec::new(),
                 anti_leech_rules: Vec::new(),
                 anti_leech_seeded: false,
+                auto_ban_dims: xfer_bt::AutoBanConfig::default(),
             }),
             preview_jobs: Arc::new(Mutex::new(HashMap::new())),
             preview_sem: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -652,6 +657,51 @@ impl TaskManager {
                 }
             }
         });
+        // 实时反吸血巡检：15s 一轮（行为检测，不依赖任何订阅名单）
+        let ban_scanner = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                ban_scanner.run_auto_ban_tick();
+            }
+        });
+    }
+
+    /// 实时反吸血：每 15s 扫一遍活动 BT 引擎里的 peer，命中维度即封禁，
+    /// 并把「原因」写进全局封禁名单（任务详情的节点表按它显示）。
+    ///
+    /// 与订阅名单无关：只看**这一轮观测到的行为**，阈值在 `xfer-bt` 里
+    /// （宁可少封，封错一个种子就会直接掉速）。
+    fn run_auto_ban_tick(&self) {
+        let dims = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.anti_leech_enabled {
+                return;
+            }
+            inner.auto_ban_dims
+        };
+        let engines: Vec<Arc<TorrentEngine>> =
+            self.bt_engines.lock().unwrap().values().cloned().collect();
+        for engine in engines {
+            for (ip, reason) in engine.auto_ban(dims) {
+                let secs = match reason {
+                    xfer_bt::AutoBanReason::Dead => 15 * 60,
+                    xfer_bt::AutoBanReason::Dial => 60 * 60,
+                    _ => 30 * 60,
+                };
+                let mut inner = self.inner.lock().unwrap();
+                inner.bt_bans.insert(
+                    ip,
+                    BtBanEntry {
+                        expires: Some(Instant::now() + Duration::from_secs(secs)),
+                        manual: false,
+                        reason: reason.as_str(),
+                    },
+                );
+            }
+        }
     }
 
     /// 构造并启动调度器（须在 tokio runtime 内调用）。
@@ -769,7 +819,15 @@ impl TaskManager {
                     .get("manual")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                restored.insert(ip, BtBanEntry { expires, manual });
+                // 旧会话没有 reason 字段：手动记 manual，其余记 ban_list（历史名单）
+                restored.insert(
+                    ip,
+                    BtBanEntry {
+                        expires,
+                        manual,
+                        reason: if manual { "manual" } else { "ban_list" },
+                    },
+                );
             }
             if !restored.is_empty() {
                 mgr.inner.lock().unwrap().bt_bans = restored;
@@ -3194,6 +3252,7 @@ impl TaskManager {
                         BtBanEntry {
                             expires: None,
                             manual: false,
+                            reason: "ban_list",
                         },
                     );
                 }
@@ -3743,7 +3802,7 @@ impl TaskManager {
         // `addr` 只有地址、`port` 留空由界面按「无端口」渲染。
         // 一次 getPeers 同时给出在线/尝试中/已断开/已封禁四类。
         let mut arr = arr;
-        for (ip, remaining, manual) in self.banned_peer_list() {
+        for (ip, remaining, manual, reason) in self.banned_peer_list() {
             arr.push(json!({
                 "addr": ip.to_string(),
                 "connected": false,
@@ -3751,7 +3810,7 @@ impl TaskManager {
                 "attempting": false,
                 "remainingSecs": remaining,
                 "source": if manual { "manual" } else { "auto" },
-                "banReason": if manual { "manual" } else { "ban_list" },
+                "banReason": reason,
                 "tcpFails": 0,
                 "utpFails": 0,
                 "udpFails": 0,
@@ -3928,6 +3987,7 @@ impl TaskManager {
                 BtBanEntry {
                     expires,
                     manual: true,
+                    reason: "manual",
                 },
             );
             // 顺手清理其它已过期条目，避免名单无限增长
@@ -3973,8 +4033,8 @@ impl TaskManager {
 
     /// 封禁名单的完整快照（含来源），供 getPeers 的 banned 分组展示。
     ///
-    /// 返回 (IP, 剩余秒数（0 = 永久）, 是否手动封禁)。
-    pub fn banned_peer_list(&self) -> Vec<(IpAddr, u64, bool)> {
+    /// 返回 (IP, 剩余秒数（0 = 永久）, 是否手动封禁, 封禁原因)。
+    pub fn banned_peer_list(&self) -> Vec<(IpAddr, u64, bool, &'static str)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         inner.bt_bans.retain(|_, e| e.is_active(now));
@@ -3986,7 +4046,7 @@ impl TaskManager {
                     .expires
                     .map(|t| t.saturating_duration_since(now).as_secs())
                     .unwrap_or(0);
-                (*ip, remaining, e.manual)
+                (*ip, remaining, e.manual, e.reason)
             })
             .collect()
     }
@@ -4247,6 +4307,8 @@ impl TaskManager {
             "refreshing": self.antileech_refreshing.load(Ordering::Relaxed) > 0,
             "sources": inner.anti_leech_sources,
             "rules": inner.anti_leech_rules,
+            // 实时检测的四个维度（新设置页按这个渲染开关）
+            "dimensions": inner.auto_ban_dims,
         })
     }
 
@@ -4263,6 +4325,21 @@ impl TaskManager {
                 if inner.anti_leech_enabled != enabled {
                     inner.anti_leech_enabled = enabled;
                     enabled_changed = true;
+                }
+            }
+            for (key, field) in [
+                ("leech", 0),
+                ("dead", 1),
+                ("flood", 2),
+                ("dial", 3),
+            ] {
+                if let Some(v) = obj.get(key).and_then(Value::as_bool) {
+                    match field {
+                        0 => inner.auto_ban_dims.leech = v,
+                        1 => inner.auto_ban_dims.dead = v,
+                        2 => inner.auto_ban_dims.flood = v,
+                        _ => inner.auto_ban_dims.dial = v,
+                    }
                 }
             }
             if let Some(secs) = obj.get("intervalSec").and_then(Value::as_u64) {
