@@ -408,6 +408,8 @@ pub struct TaskManager {
     /// 前端靠它轮询"什么时候结束"，避免 RPC 长时间挂起。
     /// 用计数是因为手动与定时刷新可能重叠。
     antileech_refreshing: std::sync::atomic::AtomicUsize,
+    /// 反吸血巡检是否在跑（防重入；巡检是同步重活，跑在 blocking 线程池）
+    auto_ban_inflight: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<EngineEvent>,
     /// HTTP 客户端（按 `user-agent` / `all-proxy` 全局选项构建，变更时重建）。
     client: std::sync::RwLock<reqwest::Client>,
@@ -490,6 +492,7 @@ impl TaskManager {
             antileech_snapshot: Mutex::new(Arc::new(AntiLeechSnapshot::default())),
             antileech_refresh_lock: tokio::sync::Mutex::new(()),
             antileech_refreshing: std::sync::atomic::AtomicUsize::new(0),
+            auto_ban_inflight: std::sync::atomic::AtomicBool::new(false),
             events: tx,
             client: std::sync::RwLock::new(xfer_http::build_client()),
             client_sig: Mutex::new(None),
@@ -664,7 +667,10 @@ impl TaskManager {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                ban_scanner.run_auto_ban_tick();
+                // 同步扫描放进 blocking 线程池：它要拿锁、遍历位图，占住 async worker
+                // 会把同一 runtime 上的 RPC 处理拖住（线上出现过 task.tell 超时）。
+                let scanner = ban_scanner.clone();
+                let _ = tokio::task::spawn_blocking(move || scanner.run_auto_ban_tick()).await;
             }
         });
     }
@@ -675,6 +681,20 @@ impl TaskManager {
     /// 与订阅名单无关：只看**这一轮观测到的行为**，阈值在 `xfer-bt` 里
     /// （宁可少封，封错一个种子就会直接掉速）。
     fn run_auto_ban_tick(&self) {
+        // 防重入：上一轮还没扫完就不再开一轮（扫描里有锁与位图遍历）
+        if self
+            .auto_ban_inflight
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ClearOnDrop(&self.auto_ban_inflight);
         let dims = {
             let inner = self.inner.lock().unwrap();
             inner.auto_ban_dims

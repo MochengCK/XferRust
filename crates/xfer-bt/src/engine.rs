@@ -1184,7 +1184,8 @@ struct PeerSnapshot {
     unchoked_for: u64,
     choke_flips: u32,
     keepalives: u32,
-    useful: bool,
+    /// 对端已拥有片的位图（判定"有没有我们要的片"用，懒计算）
+    have: PieceMap,
 }
 /// 只下不上：放行上传（unchoked）持续这么久、从它下了这么多、上传仍是 0 才判。
 const LEECH_UNCHOKED_SECS: u64 = 120;
@@ -3441,23 +3442,6 @@ impl TorrentEngine {
         let now = Instant::now();
         let mut out: Vec<(IpAddr, AutoBanReason, Option<Instant>)> = Vec::new();
 
-        // 本任务还缺哪些片：判断"这个 peer 对我们到底有没有用"。
-        // 磁力元数据未就绪时 store 为 None（片数未知），此时不因"缺片"排除任何 peer。
-        let (ours, piece_count): (Option<PieceMap>, u32) = {
-            let store = self.store.lock().unwrap();
-            match store.as_ref() {
-                Some(st) => (Some(st.map().clone()), st.piece_count()),
-                None => (None, 0),
-            }
-        };
-        // 对端手里有没有我们缺的片：遇到第一片缺的就早退。
-        let holds_missing = |peer_have: &PieceMap| -> bool {
-            match &ours {
-                None => true,
-                Some(map) => (0..piece_count).any(|i| !map.is_set(i) && peer_have.is_set(i)),
-            }
-        };
-
         // 先在锁外收集判定所需的数据，避免持 peers 读锁时再锁 state
         let peers: Vec<PeerSnapshot> = self
             .peers
@@ -3477,10 +3461,21 @@ impl TorrentEngine {
                     unchoked_for: st.last_unchoke.elapsed().as_secs(),
                     choke_flips: st.choke_unchoke_count,
                     keepalives: st.keepalive_count,
-                    useful: holds_missing(&st.have),
+                    have: st.have.clone(),
                 }
             })
             .collect();
+
+        // 只有已经通过"时间/字节"门槛的候选才去比对位图：`holds_missing` 是
+        // O(片数) 的，放在每个 peer 上都跑一遍会把 15s 巡检变成重活（RPC 会被拖慢）。
+        let holds_missing = |peer: &PeerSnapshot| -> bool {
+            let store = self.store.lock().unwrap();
+            let Some(st) = store.as_ref() else {
+                return true; // 磁力元数据未就绪：不因此排除
+            };
+            let ours = st.map();
+            (0..st.piece_count()).any(|i| !ours.is_set(i) && peer.have.is_set(i))
+        };
 
         for peer in peers {
             if self.is_banned(&peer.ip) {
@@ -3495,7 +3490,7 @@ impl TorrentEngine {
                 && peer.unchoked_for >= LEECH_UNCHOKED_SECS
                 && peer.down >= LEECH_MIN_DOWN_BYTES
                 && peer.up == 0
-                && peer.useful
+                && holds_missing(&peer)
             {
                 let until = Some(now + self.ban_ttl(peer.ip, LEECH_BAN_BASE));
                 self.ban_ip(peer.ip, until);
@@ -3508,7 +3503,7 @@ impl TorrentEngine {
                 && peer.secs >= DEAD_MIN_SECS
                 && peer.down == 0
                 && peer.up == 0
-                && peer.useful
+                && holds_missing(&peer)
             {
                 let until = Some(now + self.ban_ttl(peer.ip, DEAD_BAN_BASE));
                 self.ban_ip(peer.ip, until);
