@@ -72,38 +72,11 @@ async fn run(cfg: EngineConfig) -> std::io::Result<()> {
     manager.set_initial_options(&cfg.initial_options);
     let events = manager.events();
 
-    // 局域网传输：按下载目录（接收落盘）+ 数据目录（设备身份/任务表）拉起。
-    // 启动失败（端口/权限等）只告警，不影响引擎本身可用。
-    let data_dir = lan_data_dir(&cfg);
-    let lan = match xfer_lan::LanController::start(cfg.download_dir.clone(), data_dir.clone()).await {
-        Ok(lan) => {
-            let status = lan.status();
-            tracing::info!(
-                enabled = status.enabled,
-                running = status.running,
-                device_id = %status.device_id,
-                device_name = %status.device_name,
-                recv_dir = %status.recv_dir,
-                data_dir = %data_dir.display(),
-                "局域网互传控制器就绪"
-            );
-            Some(lan)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "局域网互传控制器启动失败，本次引擎不提供互传设置");
-            None
-        }
-    };
-
-    let router = std::sync::Arc::new(match lan.clone() {
-        Some(lan) => xfer_rpc::Router::with_lan(
-            cfg.rpc_secret.clone(),
-            manager.clone(),
-            events,
-            lan,
-        ),
-        None => xfer_rpc::Router::new(cfg.rpc_secret.clone(), manager.clone(), events),
-    });
+    let router = std::sync::Arc::new(xfer_rpc::Router::new(
+        cfg.rpc_secret.clone(),
+        manager.clone(),
+        events,
+    ));
     let bind: std::net::SocketAddr = ([127, 0, 0, 1], cfg.rpc_listen_port).into();
     let shutdown = manager.shutdown_token();
     let engine_shutdown = shutdown.clone();
@@ -138,9 +111,6 @@ async fn run(cfg: EngineConfig) -> std::io::Result<()> {
     };
     if let Some(task) = mcp_task {
         task.abort();
-    }
-    if let Some(lan) = lan {
-        lan.stop().await;
     }
     result
 }
@@ -347,29 +317,11 @@ async fn embedded_stdio(
     push_loopback_no_proxy(&mut options);
     manager.set_initial_options(&options);
 
-    // 互传：只读配置、按需启动（发现端口 41234 只能有一个监听者，独立进程先绑走
-    // 会让之后启动的应用看不见任何设备）。
-    let lan_dir = host
-        .as_ref()
-        .map(|h| h.data_dir.clone())
-        .or_else(|| xfer_types::home_dir().map(|home| home.join(".xfer")));
-    let lan = match lan_dir {
-        Some(data_dir) => match xfer_lan::LanController::start_deferred(download_dir.clone(), data_dir)
-            .await
-        {
-            Ok(lan) => Some(lan),
-            Err(e) => {
-                eprintln!("[xferrust mcp] 互传配置读取失败：{e}");
-                None
-            }
-        },
-        None => None,
-    };
-
-    let router = std::sync::Arc::new(match &lan {
-        Some(lan) => xfer_rpc::Router::with_lan(None, manager.clone(), manager.events(), lan.clone()),
-        None => xfer_rpc::Router::new(None, manager.clone(), manager.events()),
-    });
+    let router = std::sync::Arc::new(xfer_rpc::Router::new(
+        None,
+        manager.clone(),
+        manager.events(),
+    ));
     let server = xfer_mcp::McpServer::new(router, None);
     eprintln!(
         "[xferrust mcp] 独立模式：下载目录 {}，会话 {}{}",
@@ -387,7 +339,6 @@ async fn embedded_stdio(
         let rpc_port = host.rpc_port.unwrap_or(16800);
         {
             let manager = manager.clone();
-            let lan = lan.clone();
             let relay = relay.clone();
             let handed_over = handed_over.clone();
             let mcp_port = host.mcp_port.unwrap_or(port);
@@ -401,10 +352,6 @@ async fn embedded_stdio(
                     // 应用起来了：先停手，再谈接手
                     let paused = manager.pause_all();
                     let _ = manager.save_session();
-                    if let Some(lan) = &lan {
-                        // 让出 UDP 41234，应用那边的互传才能发现设备
-                        lan.stop().await;
-                    }
                     handed_over.store(true, Ordering::SeqCst);
                     let note = if mcp_enabled && mcp_health_ok(mcp_port).await {
                         let url = format!("http://127.0.0.1:{mcp_port}/mcp");
@@ -459,15 +406,6 @@ async fn embedded_stdio(
                 println!("{frame}");
                 let _ = std::io::stdout().flush();
                 continue;
-            }
-        }
-        // 真正用到互传服务（发现/任务/发送）时才拉起：平时不占发现端口，也不广播
-        // 设备名；只读状态或改配置不需要先起服务（后者自己会按需启动）。
-        if needs_lan_service(line) {
-            if let Some(lan) = &lan {
-                if let Err(e) = lan.ensure_started().await {
-                    eprintln!("[xferrust mcp] {e}");
-                }
             }
         }
         if let Some(resp) = server.handle(line) {
@@ -540,25 +478,6 @@ fn reject_task_mutation(line: &str) -> Option<String> {
     )
 }
 
-/// 这一帧请求是不是"需要互传服务已在跑"的工具（`lan_status` / `lan_set_config`
-/// 不需要：前者只读配置，后者自己会按需启动）。
-fn needs_lan_service(line: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| {
-            v.get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(|n| n.as_str())
-                .map(|name| {
-                    matches!(
-                        name,
-                        "lan_peers" | "lan_tasks" | "lan_send" | "lan_cancel" | "lan_remove"
-                    )
-                })
-        })
-        .unwrap_or(false)
-}
-
 /// 把 `localhost` / `127.0.0.1` / `::1` 补进 no-proxy（已有条目保持原样）。
 fn push_loopback_no_proxy(options: &mut Vec<(String, String)>) {
     const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -606,25 +525,6 @@ fn reply_error(id: &serde_json::Value, message: &str) {
     });
     println!("{frame}");
     let _ = std::io::stdout().flush();
-}
-
-/// 局域网本地状态目录：显式 `--data-dir` 优先；否则跟随会话文件目录
-/// （应用端把会话放在 `<userData>/.xfer/`），再退 `~/.xfer`。
-fn lan_data_dir(cfg: &EngineConfig) -> std::path::PathBuf {
-    if let Some(dir) = &cfg.data_dir {
-        return dir.clone();
-    }
-    if let Some(session) = &cfg.session {
-        if let Some(parent) = session.parent() {
-            if !parent.as_os_str().is_empty() {
-                return parent.to_path_buf();
-            }
-        }
-    }
-    match xfer_types::home_dir() {
-        Some(home) => home.join(".xfer"),
-        None => cfg.download_dir.join(".xfer"),
-    }
 }
 
 /// 日志初始化：--log 指定文件则写文件（按日轮转 + 大小上限），否则输出到标准输出；
