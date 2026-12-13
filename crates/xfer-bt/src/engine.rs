@@ -3442,17 +3442,28 @@ impl TorrentEngine {
         let now = Instant::now();
         let mut out: Vec<(IpAddr, AutoBanReason, Option<Instant>)> = Vec::new();
 
+        // 没有 peer 就没有可判定的对象：冷启动阶段每轮都空跑一遍毫无意义
+        if self.peers.read().unwrap().is_empty() {
+            return out;
+        }
+
         // 先在锁外收集判定所需的数据，避免持 peers 读锁时再锁 state
         let peers: Vec<PeerSnapshot> = self
             .peers
             .read()
             .unwrap()
             .iter()
-            .map(|(addr, cell)| {
+            .filter_map(|(addr, cell)| {
                 let st = cell.state.lock().unwrap();
-                PeerSnapshot {
+                let secs = st.connected_at.elapsed().as_secs();
+                // 冷启动阶段（新连上的对端）一条维度都判不了：最短的门槛是 120s，
+                // 直接跳过可以省掉整张位图的克隆与后续判定。
+                if secs < FLOOD_MIN_SECS {
+                    return None;
+                }
+                Some(PeerSnapshot {
                     ip: addr.ip(),
-                    secs: st.connected_at.elapsed().as_secs(),
+                    secs,
                     down: cell.downloaded.load(Ordering::Relaxed),
                     up: cell.uploaded.load(Ordering::Relaxed),
                     seed: st.is_seed,
@@ -3462,7 +3473,7 @@ impl TorrentEngine {
                     choke_flips: st.choke_unchoke_count,
                     keepalives: st.keepalive_count,
                     have: st.have.clone(),
-                }
+                })
             })
             .collect();
 
@@ -3544,6 +3555,11 @@ impl TorrentEngine {
 
         for (ip, reason, _) in &out {
             tracing::info!(ip = %ip, reason = reason.as_str(), "反吸血：已自动封禁");
+        }
+        // 诊断用：整轮耗时明显偏高时留一条（它会和 RPC 抢同一批锁）
+        let ms = now.elapsed().as_millis();
+        if ms >= 200 {
+            tracing::warn!(ms, banned = out.len(), "反吸血巡检耗时偏高");
         }
         out
     }

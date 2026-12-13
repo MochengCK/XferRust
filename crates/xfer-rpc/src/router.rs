@@ -124,7 +124,13 @@ impl Router {
         let params = req.get("params").cloned().unwrap_or(Value::Null);
 
         if NativeDispatcher::owns(method) {
+            // 诊断：单个请求耗时异常时留痕 —— 客户端超时（10s）时能直接看出是哪个方法卡住
+            let started = std::time::Instant::now();
             let result = self.native.dispatch(method, &params);
+            let ms = started.elapsed().as_millis();
+            if ms >= 500 {
+                tracing::warn!(method = %method, ms, "RPC 方法耗时偏高");
+            }
             let subscribed = method == "events.subscribe" && result.is_ok();
             HandleOutcome {
                 response: id.map(|id| frame(id, result.map_err(|e| (RPC_ERROR_CODE, e)))),
