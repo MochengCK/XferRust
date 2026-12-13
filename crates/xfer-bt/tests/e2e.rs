@@ -475,8 +475,12 @@ async fn resume_completed_file_skips_download() {
 }
 
 // ---------------------------------------------------------------------------
-// 反吸血：IP 区间与 peer_id 前缀拦截（含热更新放行）
+// 反吸血：IP 名单【不再】参与拦截；peer_id 前缀规则仍然生效
 // ---------------------------------------------------------------------------
+
+// 2026-12-13：预设 IP 订阅名单整块下线 —— 名单里的大段 IP 会把正常 peer 一起
+// 拒连（用户实测 13MB/s 掉到 2MB/s）。反吸血改为引擎侧按行为实时判定
+// （见 util::auto_ban）。这里保留一个反向用例，锁住"名单不再拦人"这条契约。
 
 /// 组装「只封本机回环」的快照：e2e 的 seed 与 tracker 都在 127.0.0.1，
 /// 命中后引擎应完全连不上，3 秒内一片都下不到。
@@ -487,7 +491,7 @@ fn loopback_blocklist() -> xfer_bt::AntiLeechSnapshot {
 }
 
 #[tokio::test]
-async fn antileech_blocks_ip_and_hot_update_releases_it() {
+async fn antileech_ip_list_no_longer_blocks_connections() {
     let dir = std::env::temp_dir().join(format!("xfer-bt-antileech-ip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -516,22 +520,14 @@ async fn antileech_blocks_ip_and_hot_update_releases_it() {
 
     let cancel = CancellationToken::new();
     let runner = tokio::spawn(engine.clone().run(cancel.clone()));
-    // 本地回环若未被拦，3 秒足够下完第一片
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    assert!(
-        done_pieces(&engine).is_empty(),
-        "反吸血名单内的 IP 不应建立连接"
-    );
-
-    // 热更新为空快照 = 关闭拦截，应立即可以下载
-    engine.set_antileech(Arc::new(xfer_bt::AntiLeechSnapshot::default()));
+    // 名单不再参与拦截：本地回环应当正常连上并在 20 秒内拿到第一片
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline && done_pieces(&engine).is_empty() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(
         !done_pieces(&engine).is_empty(),
-        "解除拦截后应恢复下载"
+        "IP 名单已不再参与拦截，名单内的地址仍应能建立连接并下载"
     );
 
     cancel.cancel();
