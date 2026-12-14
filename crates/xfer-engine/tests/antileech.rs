@@ -194,6 +194,29 @@ async fn legacy_enabled_field_no_longer_clears_snapshot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+/// 四个检测维度必须**跟着会话持久化**：用户关掉后重启应用不应被重置回全开。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_leech_dims_survive_restart() {
+    let dir = temp_dir("dims");
+    let session = write_session(&dir);
+
+    let first = TaskManager::start_with_session(None, None, session.clone());
+    first
+        .set_antileech_config(&serde_json::json!({ "leech": false, "dial": false }))
+        .unwrap();
+    drop(first);
+
+    let second = TaskManager::start_with_session(None, None, session);
+    let cfg = second.antileech_config_json();
+    assert_eq!(cfg["dimensions"]["leech"], false, "只下不上应保持关闭");
+    assert_eq!(cfg["dimensions"]["dial"], false, "拨号失败应保持关闭");
+    assert_eq!(cfg["dimensions"]["dead"], true, "未改动的维度保持默认开启");
+    assert_eq!(cfg["dimensions"]["flood"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_works_offline_from_cache() {
     let dir = temp_dir("offline");

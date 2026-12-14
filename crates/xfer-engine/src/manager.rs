@@ -935,6 +935,24 @@ impl TaskManager {
             {
                 inner.anti_leech_seeded = true;
             }
+            // 四个维度：旧会话没有该字段 → 保持默认（全开）
+            if let Some(dims) = v
+                .as_ref()
+                .and_then(|v| v["settings"]["antiLeechDims"].as_object())
+            {
+                let mut cfg = inner.auto_ban_dims;
+                for (key, on) in dims.iter() {
+                    let Some(on) = on.as_bool() else { continue };
+                    match key.as_str() {
+                        "leech" => cfg.leech = on,
+                        "dead" => cfg.dead = on,
+                        "flood" => cfg.flood = on,
+                        "dial" => cfg.dial = on,
+                        _ => {}
+                    }
+                }
+                inner.auto_ban_dims = cfg;
+            }
         }
         // 用本地缓存构建快照：随后启动的 BT 任务无需联网即可带上名单
         mgr.rebuild_antileech_snapshot();
@@ -1249,6 +1267,8 @@ impl TaskManager {
                 "antiLeechIntervalSec": inner.anti_leech_interval_sec,
                 "antiLeechSources": inner.anti_leech_sources.clone(),
                 "antiLeechRules": inner.anti_leech_rules.clone(),
+                // 实时检测的四个维度（旧会话缺失时按默认全开）
+                "antiLeechDims": inner.auto_ban_dims,
                 // 内置项是否已注入：用户删光后重启不再补回
                 "antiLeechSeeded": inner.anti_leech_seeded,
             },
@@ -4343,12 +4363,13 @@ impl TaskManager {
                 ("dial", 3),
             ] {
                 if let Some(v) = obj.get(key).and_then(Value::as_bool) {
-                    match field {
-                        0 => inner.auto_ban_dims.leech = v,
-                        1 => inner.auto_ban_dims.dead = v,
-                        2 => inner.auto_ban_dims.flood = v,
-                        _ => inner.auto_ban_dims.dial = v,
-                    }
+                    let slot = match field {
+                        0 => &mut inner.auto_ban_dims.leech,
+                        1 => &mut inner.auto_ban_dims.dead,
+                        2 => &mut inner.auto_ban_dims.flood,
+                        _ => &mut inner.auto_ban_dims.dial,
+                    };
+                    *slot = v;
                 }
             }
             if let Some(secs) = obj.get("intervalSec").and_then(Value::as_u64) {
