@@ -5959,7 +5959,9 @@ impl TorrentEngine {
         }
 
         // 常规 unchoke：选择排序最前的 N 个 interested peer
-        let regular_unchoke_count = 3;
+        // 4 + 1（常规 4、乐观 1）：槽位太少会让对端长期 choke 我们，
+        // 尤其在互传（tit-for-tat）的公共种子上直接体现为掉速。
+        let regular_unchoke_count = 4;
         let mut unchoke_set: HashSet<SocketAddr> = HashSet::new();
         for (addr, _, interested, _, _) in peer_entries.iter() {
             if unchoke_set.len() >= regular_unchoke_count {

@@ -62,8 +62,10 @@ pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 4 * 1024 * 1024;
 ///
 /// 与 HTTP 的 `split` **完全独立**：BT 连接的对象是对等节点（peer），
 /// 不是同一服务器上的 Range 分片，两者的最优并发度没有可比性。
-const DEFAULT_BT_MAX_PEERS: usize = 50;
-const MAX_BT_MAX_PEERS: usize = 200;
+/// 单任务默认连接数：50 对热门种子明显不够（qBittorrent 默认 200/任务），
+/// 实测官方镜像只有 3~4MB/s、换其它客户端能到 13~14MB/s，主要差在连接数。
+const DEFAULT_BT_MAX_PEERS: usize = 128;
+const MAX_BT_MAX_PEERS: usize = 500;
 
 /// HLS 分片并发上限。
 ///
