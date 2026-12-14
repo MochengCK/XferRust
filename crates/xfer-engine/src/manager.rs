@@ -266,7 +266,7 @@ struct Inner {
 }
 
 /// BT IP 封禁条目（全局封禁名单的一项）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct BtBanEntry {
     /// 过期时刻；None = 永久封禁。
     expires: Option<Instant>,
@@ -275,6 +275,9 @@ struct BtBanEntry {
     /// 封禁原因：`manual` / `leech` / `dead` / `flood` / `dial` / `ban_list`（旧版名单）。
     /// 任务详情的节点表按它显示"为什么被封"。
     reason: &'static str,
+    /// 该节点被封前最后使用的客户端（BEP 10 "v" 或 peer_id 前缀）；
+    /// 名单类封禁没有连接过，留空。
+    client: String,
 }
 
 impl BtBanEntry {
@@ -711,7 +714,7 @@ impl TaskManager {
         let engines: Vec<Arc<TorrentEngine>> =
             self.bt_engines.lock().unwrap().values().cloned().collect();
         for engine in engines {
-            for (ip, reason, until) in engine.auto_ban(dims) {
+            for (ip, reason, until, client) in engine.auto_ban(dims) {
                 // 过期时刻由引擎给出（含"屡犯翻倍"），这里照抄，避免两处时长口径漂移
                 let mut inner = self.inner.lock().unwrap();
                 inner.bt_bans.insert(
@@ -720,6 +723,7 @@ impl TaskManager {
                         expires: until,
                         manual: false,
                         reason: reason.as_str(),
+                        client,
                     },
                 );
             }
@@ -848,6 +852,12 @@ impl TaskManager {
                         expires,
                         manual,
                         reason: if manual { "manual" } else { "ban_list" },
+                        // 旧会话没有客户端字段：留空，界面显示 "-"
+                        client: entry
+                            .get("client")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                     },
                 );
             }
@@ -3295,6 +3305,7 @@ impl TaskManager {
                             expires: None,
                             manual: false,
                             reason: "ban_list",
+                            client: String::new(),
                         },
                     );
                 }
@@ -3846,9 +3857,10 @@ impl TaskManager {
         // `addr` 只有地址、`port` 留空由界面按「无端口」渲染。
         // 一次 getPeers 同时给出在线/尝试中/已断开/已封禁四类。
         let mut arr = arr;
-        for (ip, remaining, manual, reason) in self.banned_peer_list() {
+        for (ip, remaining, manual, reason, client) in self.banned_peer_list() {
             arr.push(json!({
                 "addr": ip.to_string(),
+                "client": client,
                 "connected": false,
                 "banned": true,
                 "attempting": false,
@@ -4024,6 +4036,17 @@ impl TaskManager {
         } else {
             None
         };
+        // 手动封禁也尽量带上客户端名：从活动引擎的节点表里按 IP 找
+        let client = {
+            let engines: Vec<Arc<TorrentEngine>> =
+                self.bt_engines.lock().unwrap().values().cloned().collect();
+            engines
+                .iter()
+                .flat_map(|e| e.peers_info())
+                .find(|p| p.addr.rsplit(':').next().is_some() && p.addr.starts_with(&parsed.to_string()))
+                .map(|p| p.client)
+                .unwrap_or_default()
+        };
         {
             let mut inner = self.inner.lock().unwrap();
             inner.bt_bans.insert(
@@ -4032,6 +4055,7 @@ impl TaskManager {
                     expires,
                     manual: true,
                     reason: "manual",
+                    client,
                 },
             );
             // 顺手清理其它已过期条目，避免名单无限增长
@@ -4078,7 +4102,7 @@ impl TaskManager {
     /// 封禁名单的完整快照（含来源），供 getPeers 的 banned 分组展示。
     ///
     /// 返回 (IP, 剩余秒数（0 = 永久）, 是否手动封禁, 封禁原因)。
-    pub fn banned_peer_list(&self) -> Vec<(IpAddr, u64, bool, &'static str)> {
+    pub fn banned_peer_list(&self) -> Vec<(IpAddr, u64, bool, &'static str, String)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         inner.bt_bans.retain(|_, e| e.is_active(now));
@@ -4090,7 +4114,7 @@ impl TaskManager {
                     .expires
                     .map(|t| t.saturating_duration_since(now).as_secs())
                     .unwrap_or(0);
-                (*ip, remaining, e.manual, e.reason)
+                (*ip, remaining, e.manual, e.reason, e.client.clone())
             })
             .collect()
     }
@@ -6090,7 +6114,16 @@ async fn drive_bt_download(
                     tracing::info!(gid = %task.gid, "进入做种状态");
                 }
                 if p.done >= p.total && p.total > 0 {
-                    // 完成后也同步一次再退出
+                    // 完成后仍在做种时**不能退出轮询**：一旦退出，状态会停在
+                    // Complete，而 `pause` 只接受 Active/Seeding —— 用户点暂停
+                    // 做种会被拒（表现为"暂停后直接变完成任务"）。
+                    if engine.is_seeding() {
+                        if task.shared.lock().unwrap().status != Status::Seeding {
+                            task.set_status(Status::Seeding);
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
                     break;
                 }
             }

@@ -918,6 +918,10 @@ pub struct PeerInfo {
     /// 高位在前，即 BEP 3 bitfield 的 hex 编码）。seed 为全 1；
     /// 位图未知（磁力元数据未就绪）为空串。
     pub bitfield: String,
+    /// 当前在途请求数（诊断用：为 0 且未被 choke 说明选片/补请求卡住）。
+    pub in_flight: usize,
+    /// 当前自适应流水线深度。
+    pub pipeline: usize,
     /// 该对端向本端的即时速率（B/s，1Hz 采样折算）。
     pub down_speed: u64,
     /// 本端向该对端的即时速率（B/s，1Hz 采样折算）。
@@ -967,6 +971,8 @@ struct PeerCell {
     /// 收到 A 的 Rendezvous 后要把 Connect 转告 B，而 B 的 stream 由 B 自己
     /// 的消息循环持有）。由 1s 的 ext_timer 出队发送。
     ext_out_queue: Mutex<Vec<(u8, Vec<u8>)>>,
+    /// 当前在途请求数（会话在每次补请求/收块后写入，仅供 RPC 诊断）。
+    in_flight: std::sync::atomic::AtomicUsize,
     /// 有新 Have 待发送时的唤醒信号（`broadcast_have` 立即唤醒会话，
     /// 不再等 10s 的 choke tick —— 对端晚知道 10 秒会直接影响互惠上传）。
     out_kick: tokio::sync::Notify,
@@ -1209,6 +1215,8 @@ struct PeerSnapshot {
     keepalives: u32,
     /// 对端已拥有片的位图（判定"有没有我们要的片"用，懒计算）
     have: PieceMap,
+    /// 客户端描述（BEP 10 "v" 优先，其次 peer_id 前缀）：封禁后展示用
+    client: String,
 }
 /// 只下不上：放行上传（unchoked）持续这么久、从它下了这么多、上传仍是 0 才判。
 const LEECH_UNCHOKED_SECS: u64 = 120;
@@ -3120,6 +3128,7 @@ impl TorrentEngine {
             transport: Mutex::new(TransportKind::Tcp),
             have_out_queue: Mutex::new(Vec::new()),
             ext_out_queue: Mutex::new(Vec::new()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
             out_kick: tokio::sync::Notify::new(),
             kill: CancellationToken::new(),
         });
@@ -3180,7 +3189,9 @@ impl TorrentEngine {
             utp_fails,
             udp_fails,
             attempting: false,
-        };
+                    in_flight: 0,
+            pipeline: 0,
+};
         drop(st);
         let mut dc = self.disconnected_peers.lock().unwrap();
         if let Some(pos) = dc.iter().position(|p| p.addr == info.addr) {
@@ -3519,9 +3530,9 @@ impl TorrentEngine {
     ///
     /// 返回这一轮新封禁的 (IP, 原因)。阈值都是**保守值**：宁可少封，
     /// 也不要把正常 peer 一起封掉（封错一个种子会直接掉速）。
-    pub fn auto_ban(&self, cfg: AutoBanConfig) -> Vec<(IpAddr, AutoBanReason, Option<Instant>)> {
+    pub fn auto_ban(&self, cfg: AutoBanConfig) -> Vec<(IpAddr, AutoBanReason, Option<Instant>, String)> {
         let now = Instant::now();
-        let mut out: Vec<(IpAddr, AutoBanReason, Option<Instant>)> = Vec::new();
+        let mut out: Vec<(IpAddr, AutoBanReason, Option<Instant>, String)> = Vec::new();
 
         // 没有 peer 就没有可判定的对象：冷启动阶段每轮都空跑一遍毫无意义
         if self.peers.read().unwrap().is_empty() {
@@ -3554,6 +3565,7 @@ impl TorrentEngine {
                     choke_flips: st.choke_unchoke_count,
                     keepalives: st.keepalive_count,
                     have: st.have.clone(),
+                    client: peer_client_desc(&st),
                 })
             })
             .collect();
@@ -3569,6 +3581,12 @@ impl TorrentEngine {
             (0..st.piece_count()).any(|i| !ours.is_set(i) && peer.have.is_set(i))
         };
 
+        // 做种（已完成）时不能按下载侧判据封人：
+        // - `leech` 要"从它下了 16MB 却上传 0"，做种时我们根本不下载，必然误伤；
+        // - `dead` 要"双向 0 字节"，做种时对端只取不给同样满足，也会误伤。
+        // 只保留 flood / dial 两个与方向无关的维度。
+        let seeding = self.is_done();
+
         for peer in peers {
             if self.is_banned(&peer.ip) {
                 continue;
@@ -3576,6 +3594,7 @@ impl TorrentEngine {
             // ① 只下不上：必须**已经放行上传 ≥120s**（unchoked 且此后没再 choke），
             //    对方也还 interested——否则"上传为 0"只是因为它没被放行、没请求，不是吸血。
             if cfg.leech
+                && !seeding
                 && !peer.seed
                 && peer.peer_interested
                 && !peer.we_choked
@@ -3586,12 +3605,13 @@ impl TorrentEngine {
             {
                 let until = Some(now + self.ban_ttl(peer.ip, LEECH_BAN_BASE));
                 self.ban_ip(peer.ip, until);
-                out.push((peer.ip, AutoBanReason::Leech, until));
+                out.push((peer.ip, AutoBanReason::Leech, until, peer.client.clone()));
                 continue;
             }
             // ② 僵尸连接：连上很久、双向 0 字节，**且它手里有我们缺的片**。
             //    没有缺失片的对端只是"暂时用不上"，不该封——后面可能还要靠它。
             if cfg.dead
+                && !seeding
                 && peer.secs >= DEAD_MIN_SECS
                 && peer.down == 0
                 && peer.up == 0
@@ -3599,7 +3619,7 @@ impl TorrentEngine {
             {
                 let until = Some(now + self.ban_ttl(peer.ip, DEAD_BAN_BASE));
                 self.ban_ip(peer.ip, until);
-                out.push((peer.ip, AutoBanReason::Dead, until));
+                out.push((peer.ip, AutoBanReason::Dead, until, peer.client.clone()));
                 continue;
             }
             // ③ 消息洪泛：连接满 2 分钟后才判，按"每分钟次数"折算。
@@ -3610,7 +3630,7 @@ impl TorrentEngine {
                 {
                     let until = Some(now + self.ban_ttl(peer.ip, FLOOD_BAN_BASE));
                     self.ban_ip(peer.ip, until);
-                    out.push((peer.ip, AutoBanReason::Flood, until));
+                    out.push((peer.ip, AutoBanReason::Flood, until, peer.client.clone()));
                 }
             }
         }
@@ -3629,12 +3649,12 @@ impl TorrentEngine {
                 if n >= DIAL_MIN_FAILS && !self.is_banned(&ip) {
                     let until = Some(now + self.ban_ttl(ip, DIAL_BAN_BASE));
                     self.ban_ip(ip, until);
-                    out.push((ip, AutoBanReason::Dial, until));
+                    out.push((ip, AutoBanReason::Dial, until, String::new()));
                 }
             }
         }
 
-        for (ip, reason, _) in &out {
+        for (ip, reason, _, _) in &out {
             tracing::info!(ip = %ip, reason = reason.as_str(), "反吸血：已自动封禁");
         }
         // 诊断用：整轮耗时明显偏高时留一条（它会和 RPC 抢同一批锁）
@@ -3806,6 +3826,8 @@ impl TorrentEngine {
                     connected_secs: st.connected_at.elapsed().as_secs(),
                     progress,
                     bitfield,
+                    in_flight: c.in_flight.load(Ordering::Relaxed),
+                    pipeline: *c.pipeline.lock().unwrap(),
                     down_speed,
                     up_speed,
                     tcp_fails,
@@ -3846,6 +3868,8 @@ impl TorrentEngine {
                 connected_secs: 0,
                 progress: None,
                 bitfield: String::new(),
+                in_flight: 0,
+                pipeline: 0,
                 down_speed: 0,
                 up_speed: 0,
                 tcp_fails,
@@ -5013,6 +5037,9 @@ impl TorrentEngine {
                         Message::RejectRequest { index, begin, length: _ } => {
                             // Fast Extension: 对端拒绝了我们的请求
                             ctx.in_flight.remove(&(index, begin));
+                            ctx.cell
+                                .in_flight
+                                .store(ctx.in_flight.len(), Ordering::Relaxed);
                             ctx.stale_count = ctx.stale_count.saturating_add(1);
                             tracing::debug!(
                                 peer = %ctx.cell.addr,
@@ -5195,6 +5222,9 @@ impl TorrentEngine {
                             // 数据本身**收到即落盘**（见 `stage_block`）—— 这里只记
                             // 「哪些块到了」，不再把整片攒在这条连接的会话里。
                             ctx.in_flight.remove(&(index, begin));
+                            ctx.cell
+                                .in_flight
+                                .store(ctx.in_flight.len(), Ordering::Relaxed);
                             if !ctx.blocks.contains(&(index, begin))
                                 && self.stage_block(ctx, index, begin, &block)
                             {
@@ -8139,6 +8169,7 @@ mod tests {
             transport: Mutex::new(TransportKind::Tcp),
             have_out_queue: Mutex::new(Vec::new()),
             ext_out_queue: Mutex::new(Vec::new()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
             out_kick: tokio::sync::Notify::new(),
             kill: CancellationToken::new(),
         })
