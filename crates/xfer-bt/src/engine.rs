@@ -150,6 +150,12 @@ const PIPELINE_MIN: usize = 16;
 const PIPELINE_INITIAL: usize = 256;
 /// 流水线最大深度（§7.8）。
 const PIPELINE_MAX: usize = 256;
+/// 整片写缓冲的全局上限：所有 peer 的未完成片合计不超过这个量。
+///
+/// 片在内存里攒满 256KiB 才落盘一次（写入次数从 16 次降到 1 次），代价是
+/// 内存占用；超过上限的块回退成逐块直写，保证不会把内存吃穿（安卓尤其要控）。
+const MAX_BUFFERED_BYTES: u64 = 96 * 1024 * 1024;
+
 /// 单 peer 片队列容量下限：多片并行才能填满带宽延迟积
 /// （单片 256KiB 在途 → 200ms RTT 下吞吐被限死在 ~1.3MB/s）。
 /// 实际容量按「打满流水线窗口所需片数」动态计算，此为下限。
@@ -961,6 +967,9 @@ struct PeerCell {
     /// 收到 A 的 Rendezvous 后要把 Connect 转告 B，而 B 的 stream 由 B 自己
     /// 的消息循环持有）。由 1s 的 ext_timer 出队发送。
     ext_out_queue: Mutex<Vec<(u8, Vec<u8>)>>,
+    /// 有新 Have 待发送时的唤醒信号（`broadcast_have` 立即唤醒会话，
+    /// 不再等 10s 的 choke tick —— 对端晚知道 10 秒会直接影响互惠上传）。
+    out_kick: tokio::sync::Notify,
     /// 逐 peer 停机信号：淘汰/剪除/注销时置位，会话立即退出。
     /// 缺了它，被注销的会话仍在后台下载（选片不查 peers 表）——
     /// 淘汰只是"除名"不是"断开"，连接泄漏且调度换血全部空转。
@@ -990,6 +999,20 @@ struct PeerCtx {
     stale_count: u32,
     /// 进入「被对端 choke」状态的时间；Some 表示正在宽限期内保留已收块。
     choked_since: Option<Instant>,
+    /// 全引擎共用的"已缓冲字节"计数器（整片写缓冲的配额，见 MAX_BUFFERED_BYTES）
+    buffered_gauge: Arc<AtomicU64>,
+}
+
+impl Drop for PeerCtx {
+    fn drop(&mut self) {
+        // 会话结束/被淘汰时还没落盘的块要归还配额，否则配额只增不减，
+        // 最终所有 peer 都退化成逐块直写。
+        let bytes: u64 = self.block_buf.values().map(|b| b.len() as u64).sum();
+        if bytes > 0 {
+            self.buffered_gauge
+                .fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 /// 进度快照。
@@ -1308,6 +1331,8 @@ pub struct TorrentEngine {
     banned: Mutex<HashMap<IpAddr, Option<Instant>>>,
     /// 自动封禁的屡犯计数（每次自动封禁 +1，时长按它翻倍）。
     ban_strikes: Mutex<HashMap<IpAddr, u32>>,
+    /// 整片写缓冲的已用字节（配额见 MAX_BUFFERED_BYTES）。
+    buffered_bytes: Arc<AtomicU64>,
     /// 反吸血快照（IP 区间 + 客户端规则）。订阅刷新后整体替换（`Arc`），
     /// 读路径只取读锁做二分/前缀匹配，不写任何状态。
     /// **与 `banned` 分开存**：`banned_ips()` 只上报临时/永久封禁，
@@ -1480,6 +1505,7 @@ impl TorrentEngine {
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
             ban_strikes: Mutex::new(HashMap::new()),
+            buffered_bytes: Arc::new(AtomicU64::new(0)),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -1560,6 +1586,7 @@ impl TorrentEngine {
             disconnected_peers: Mutex::new(Vec::new()),
             banned: Mutex::new(HashMap::new()),
             ban_strikes: Mutex::new(HashMap::new()),
+            buffered_bytes: Arc::new(AtomicU64::new(0)),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -3040,6 +3067,7 @@ impl TorrentEngine {
             transport: Mutex::new(TransportKind::Tcp),
             have_out_queue: Mutex::new(Vec::new()),
             ext_out_queue: Mutex::new(Vec::new()),
+            out_kick: tokio::sync::Notify::new(),
             kill: CancellationToken::new(),
         });
         self.peers.write().unwrap().insert(addr, cell.clone());
@@ -4665,7 +4693,7 @@ impl TorrentEngine {
             }
         }
 
-        let mut ctx = PeerCtx::new(cell.clone());
+        let mut ctx = PeerCtx::new(cell.clone(), self.buffered_bytes.clone());
         self.peer_message_loop(&mut peer_stream, &mut ctx, &mut reader)
             .await
     }
@@ -4732,6 +4760,13 @@ impl TorrentEngine {
         let piece_count = self.store.lock().unwrap().as_ref().unwrap().piece_count();
         let mut pex_exchange = xfer_discovery::pex::PexExchange::new();
 
+        // 建连后**立即**跑一次 choking 决策：不要等 10s 的第一次 tick 才
+        // unchoke 对端 —— 冷启动前 10 秒里对端拿不到数据就不会回敬上传。
+        // （`interval` 的首次 tick 虽然是立即的，但这里显式执行一次更确定，
+        //  也不受 select 分支先后顺序影响。）
+        self.decide_choking(stream, &ctx.cell).await?;
+        self.flush_haves(stream, &ctx.cell).await?;
+
         // 进入循环前先灌一次请求流水线。
         // Unchoke / bitfield 可能在握手或磁力元数据阶段就已被消费掉，
         // 若只等循环内事件触发首次填充，连接会一直空转（有节点但速度恒为 0）。
@@ -4758,17 +4793,16 @@ impl TorrentEngine {
                     st.last_keepalive = Instant::now();
                     // 注意：不计入 keepalive_count，避免洪泛误判
                 }
+                // 片完成后 `broadcast_have` 立即唤醒：Have 立刻发出去，
+                // 对端才能马上 interested/请求，互惠上传不至于延迟 10 秒。
+                _ = ctx.cell.out_kick.notified() => {
+                    self.flush_haves(stream, &ctx.cell).await?;
+                }
                 _ = choke_timer.tick() => {
                     // Choking 算法决策
-                    self.decide_choking(stream, &ctx.cell).await?;                    // 出队并发送 broadcast_have 积攒的 Have 消息
-                    let haves: Vec<u32> =
-                        std::mem::take(&mut *ctx.cell.have_out_queue.lock().unwrap());
-                    for p in haves {
-                        stream
-                            .write_all(&Message::Have(p).encode())
-                            .await
-                            .map_err(|e| format!("Have 发送失败: {e}"))?;
-                    }
+                    self.decide_choking(stream, &ctx.cell).await?;
+                    // 兜底：tick 期间积攒的 Have 一并发出
+                    self.flush_haves(stream, &ctx.cell).await?;
                     // 每轮兜底补发请求（aria2 的 decideInterest/每轮补请求语义）。
                     // 事件触发式 fill 存在漏触发场景：unchoke 时所有片都被其他
                     // peer 占用 → assign_piece 返回 None → 之后片被释放也无人
@@ -4791,7 +4825,14 @@ impl TorrentEngine {
                             self.release_all_pieces(&ctx.cell);
                             ctx.in_flight.clear();
                             ctx.blocks.clear();
-                            ctx.block_buf.clear();
+                            {
+                                let freed: u64 =
+                                    ctx.block_buf.values().map(|b| b.len() as u64).sum();
+                                if freed > 0 {
+                                    ctx.buffered_gauge.fetch_sub(freed, Ordering::Relaxed);
+                                }
+                                ctx.block_buf.clear();
+                            }
                             ctx.buffered.clear();
                             ctx.block_need.clear();
                             ctx.block_have.clear();
@@ -5136,9 +5177,35 @@ impl TorrentEngine {
                                 // 整片数据：跨界片从会话缓存拼（其字节写不进
                                 // 未选文件的句柄），其余片从磁盘回读 —— 刚写的
                                 // 块还在页缓存里，回读只是一次片长拷贝。
+                                // SHA-1 放 blocking 线程池：256KiB 一片、13MB/s 时
+                                // 每秒约 50 次，留在 runtime 线程上会直接抢走 worker。
                                 let accepted = match self.piece_bytes(ctx, index) {
                                     Some((data, on_disk)) => {
-                                        self.accept_piece(index, &data, &expected, on_disk)
+                                        match tokio::task::spawn_blocking(move || {
+                                            let ok = verify_piece(&data, &expected);
+                                            (data, ok)
+                                        })
+                                        .await
+                                        {
+                                            Ok((data, true)) => {
+                                                self.accept_piece_verified(index, &data, on_disk)
+                                            }
+                                            Ok((_, false)) => {
+                                                tracing::warn!(
+                                                    piece = index,
+                                                    "片哈希校验失败，重新下载"
+                                                );
+                                                false
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    piece = index,
+                                                    error = %e,
+                                                    "片校验任务失败，重新下载"
+                                                );
+                                                false
+                                            }
+                                        }
                                     }
                                     None => false,
                                 };
@@ -5149,7 +5216,19 @@ impl TorrentEngine {
                                 // 仅释放该片的槽位与缓存；其余在途片继续下载
                                 self.release_piece(&ctx.cell, index);
                                 ctx.blocks.retain(|&(pi, _)| pi != index);
-                                ctx.block_buf.retain(|&(pi, _), _| pi != index);
+                                {
+                                    // 归还该片占用的缓冲配额（写盘/丢弃前统计）
+                                    let freed: u64 = ctx
+                                        .block_buf
+                                        .iter()
+                                        .filter(|((pi, _), _)| *pi == index)
+                                        .map(|(_, b)| b.len() as u64)
+                                        .sum();
+                                    if freed > 0 {
+                                        ctx.buffered_gauge.fetch_sub(freed, Ordering::Relaxed);
+                                    }
+                                    ctx.block_buf.retain(|&(pi, _), _| pi != index);
+                                }
                                 ctx.buffered.remove(&index);
                                 ctx.in_flight.retain(|&(pi, _)| pi != index);
                                 ctx.block_need.remove(&index);
@@ -5897,6 +5976,29 @@ impl TorrentEngine {
         fast_set
     }
 
+    /// 把该 peer 的待发 Have 队列清空并写出去。
+    async fn flush_haves(
+        &self,
+        stream: &mut PeerStream,
+        cell: &Arc<PeerCell>,
+    ) -> Result<(), String> {
+        loop {
+            let haves: Vec<u32> = {
+                let mut q = cell.have_out_queue.lock().unwrap();
+                if q.is_empty() {
+                    return Ok(());
+                }
+                std::mem::take(&mut *q)
+            };
+            for p in haves {
+                stream
+                    .write_all(&Message::Have(p).encode())
+                    .await
+                    .map_err(|e| format!("Have 发送失败: {e}"))?;
+            }
+        }
+    }
+
     /// 广播 Have 消息给所有已连接的对端（BEP 3）。
     ///
     /// 每 peer 有独立 stream，无法在此直接写出。这里把片号入队各 peer 的
@@ -5906,6 +6008,8 @@ impl TorrentEngine {
         let peers = self.peers.read().unwrap();
         for cell in peers.values() {
             cell.have_out_queue.lock().unwrap().push(piece);
+            // 立刻唤醒该会话把 Have 发出去（原来只在 10s 的 choke tick 出队）
+            cell.out_kick.notify_one();
         }
     }
 
@@ -6390,11 +6494,28 @@ impl TorrentEngine {
         let Some(store) = guard.as_mut() else {
             return false;
         };
-        // 跨界片（有分段落在未选文件里）：这些字节没有句柄可写，只能攒在
-        // 会话内存里校验，校验通过后再整片写盘（旧路径）。
-        if ctx.buffered.contains(&index) || store.piece_needs_buffer(index) {
+        // 整片写缓冲：片在内存里攒满后一次落盘（一次 seek+write 代替 16 次），
+        // 校验也直接读这份缓冲、不必回读磁盘。
+        // - 跨界片（分段落在未选文件里）没有句柄可写，**必须**走缓冲；
+        // - 其余片在全局配额（MAX_BUFFERED_BYTES）内也走缓冲；
+        // - 配额用尽时回退逐块直写，保证内存不被吃穿。
+        let must_buffer = ctx.buffered.contains(&index) || store.piece_needs_buffer(index);
+        let within_quota = self
+            .buffered_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(block.len() as u64)
+            <= MAX_BUFFERED_BYTES;
+        if must_buffer || within_quota {
             ctx.buffered.insert(index);
-            ctx.block_buf.insert((index, begin), block.to_vec());
+            if ctx
+                .block_buf
+                .insert((index, begin), block.to_vec())
+                .is_none()
+            {
+                // 只对首次入库的块计费：重发的重复块是覆盖写，不新增占用
+                self.buffered_bytes
+                    .fetch_add(block.len() as u64, Ordering::Relaxed);
+            }
             return true;
         }
         match store.write_block(index, begin, block) {
@@ -6453,7 +6574,7 @@ impl TorrentEngine {
     /// assign_piece。落盘仍需锁（独占文件句柄），但写入走 OS 页缓存，
     /// 耗时远小于哈希。语义与 PieceStore::accept_piece 一致：
     /// 校验失败不落盘、不标记。
-    fn accept_piece(&self, index: u32, data: &[u8], expected: &[u8; 20], on_disk: bool) -> bool {
+    fn accept_piece_verified(&self, index: u32, data: &[u8], on_disk: bool) -> bool {
         {
             // 快速去重（锁内 O(1) 位查询）：同片已被其他连接完成时跳过，
             // 也避免为已拥有片白白计算一次 SHA-1。
@@ -6461,11 +6582,6 @@ impl TorrentEngine {
             if guard.as_ref().unwrap().have_piece(index) {
                 return false;
             }
-        }
-        // 锁外校验哈希（纯函数，只依赖 data 与 expected）
-        if !verify_piece(data, expected) {
-            tracing::warn!(piece = index, "片哈希校验失败，重新下载");
-            return false;
         }
         // 选择先于 store 锁读取：apply_selection 为「selected_files →
         // store」顺序，反向嵌套会形成 ABBA 死锁
@@ -7466,9 +7582,10 @@ fn restore_resume(
 }
 
 impl PeerCtx {
-    fn new(cell: Arc<PeerCell>) -> Self {
+    fn new(cell: Arc<PeerCell>, buffered_gauge: Arc<AtomicU64>) -> Self {
         Self {
             cell,
+            buffered_gauge,
             in_flight: HashSet::new(),
             blocks: HashSet::new(),
             block_buf: HashMap::new(),
@@ -7969,6 +8086,7 @@ mod tests {
             transport: Mutex::new(TransportKind::Tcp),
             have_out_queue: Mutex::new(Vec::new()),
             ext_out_queue: Mutex::new(Vec::new()),
+            out_kick: tokio::sync::Notify::new(),
             kill: CancellationToken::new(),
         })
     }
