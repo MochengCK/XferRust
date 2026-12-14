@@ -1333,6 +1333,9 @@ pub struct TorrentEngine {
     ban_strikes: Mutex<HashMap<IpAddr, u32>>,
     /// 整片写缓冲的已用字节（配额见 MAX_BUFFERED_BYTES）。
     buffered_bytes: Arc<AtomicU64>,
+    /// 上一次对端画像时的累计下载/上传字节（60s 差值 = 瞬时速率）。
+    last_stats_down: AtomicU64,
+    last_stats_up: AtomicU64,
     /// 反吸血快照（IP 区间 + 客户端规则）。订阅刷新后整体替换（`Arc`），
     /// 读路径只取读锁做二分/前缀匹配，不写任何状态。
     /// **与 `banned` 分开存**：`banned_ips()` 只上报临时/永久封禁，
@@ -1506,6 +1509,8 @@ impl TorrentEngine {
             banned: Mutex::new(HashMap::new()),
             ban_strikes: Mutex::new(HashMap::new()),
             buffered_bytes: Arc::new(AtomicU64::new(0)),
+            last_stats_down: AtomicU64::new(0),
+            last_stats_up: AtomicU64::new(0),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -1587,6 +1592,8 @@ impl TorrentEngine {
             banned: Mutex::new(HashMap::new()),
             ban_strikes: Mutex::new(HashMap::new()),
             buffered_bytes: Arc::new(AtomicU64::new(0)),
+            last_stats_down: AtomicU64::new(0),
+            last_stats_up: AtomicU64::new(0),
             antileech: RwLock::new(Arc::new(AntiLeechSnapshot::default())),
             last_resume_save: Mutex::new(Instant::now() - Duration::from_secs(60)),
             shutdown: CancellationToken::new(),
@@ -2251,6 +2258,7 @@ impl TorrentEngine {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut slow_peer_timer = Instant::now();
+        let mut last_stats = Instant::now();
         let mut speed_sample_timer = Instant::now();
 
         loop {
@@ -2305,6 +2313,51 @@ impl TorrentEngine {
                         if self.spawn_announce(None) {
                             last_announce = Instant::now();
                         }
+                    }
+                    // 每 60s 打一条对端画像：真实 swarm 里"速度上不去"到底卡在
+                    // 连接数、被 choke 比例，还是 seed 数量，一行就能看出来。
+                    if last_stats.elapsed() >= Duration::from_secs(60) {
+                        last_stats = Instant::now();
+                        let total: usize;
+                        let mut choked = 0usize;
+                        let mut seeds = 0usize;
+                        let mut interested = 0usize;
+                        {
+                            let peers = self.peers.read().unwrap();
+                            total = peers.len();
+                            for cell in peers.values() {
+                                let st = cell.state.lock().unwrap();
+                                if st.choked {
+                                    choked += 1;
+                                }
+                                if st.is_seed {
+                                    seeds += 1;
+                                }
+                                if st.we_interested {
+                                    interested += 1;
+                                }
+                            }
+                        }
+                        tracing::info!(
+                            peers = total,
+                            choked_by_remote = choked,
+                            seeds,
+                            we_interested = interested,
+                            down_bps = self
+                                .done_bytes
+                                .load(Ordering::Relaxed)
+                                .saturating_sub(self.last_stats_down.load(Ordering::Relaxed)),
+                            up_bps = self
+                                .uploaded()
+                                .saturating_sub(self.last_stats_up.load(Ordering::Relaxed)),
+                            "BT 对端画像"
+                        );
+                        self.last_stats_down.store(
+                            self.done_bytes.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        self.last_stats_up
+                            .store(self.uploaded(), Ordering::Relaxed);
                     }
                     // DHT get_peers 重试（无 peer 2s/5s、少量 peer 10s、充足 120s）
                     if let Some(dht) = &dht {
