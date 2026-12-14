@@ -6002,7 +6002,14 @@ async fn drive_bt_download(
                 let conn_count = peers.iter().filter(|p| p.connected).count();
                 {
                     let mut sh = task.shared.lock().unwrap();
-                    sh.completed = p.done;
+                    // completed 与 total 同一条口径：引擎刚创建、还没打开
+                    // piece store 的那几拍 `progress()` 是 (0, 0)，此时写
+                    // `completed` 会把「暂停后继续」的进度先抹成 0、再跳回
+                    // 满格（做种任务暂停再开始 = 先 0% 再 100%，用户报的形态）。
+                    // total 非零说明引擎已经知道自己的布局，done 才可信。
+                    if p.total > 0 {
+                        sh.completed = p.done;
+                    }
                     // total 只在引擎给出**非零**值时才覆盖。
                     // 磁力等待勾选、引擎刚创建还没打开 piece store 的那几拍，
                     // `progress().total` 是 0；无条件写入会抹掉 `new_torrent`
@@ -6015,7 +6022,10 @@ async fn drive_bt_download(
                     sh.connections = conn_count;
                 }
                 // 无锁同步：speed_ticker / snapshot / stat_raw 优先读原子值
-                task.completed_atomic.store(p.done, Ordering::Relaxed);
+                // 同上：布局未知前不把进度原子值写低（查询/进度条读它）
+                if p.total > 0 {
+                    task.completed_atomic.store(p.done, Ordering::Relaxed);
+                }
                 task.connections_atomic
                     .store(conn_count as u64, Ordering::Relaxed);
                 task.uploaded_atomic
