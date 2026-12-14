@@ -64,8 +64,11 @@ pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 4 * 1024 * 1024;
 /// 不是同一服务器上的 Range 分片，两者的最优并发度没有可比性。
 /// 单任务默认连接数：50 对热门种子明显不够（qBittorrent 默认 200/任务），
 /// 实测官方镜像只有 3~4MB/s、换其它客户端能到 13~14MB/s，主要差在连接数。
-const DEFAULT_BT_MAX_PEERS: usize = 128;
-const MAX_BT_MAX_PEERS: usize = 500;
+/// 单任务默认连接数：实测热门种子里「被 seed unchoke 的比例」约 1/4，
+/// 每个被 unchoke 的 seed 约 600KB/s —— 想跑到 13MB/s 需要 20+ 个 unchoke，
+/// 也就是 300 条以上连接。50/128 的默认值在热门种子上明显不够。
+const DEFAULT_BT_MAX_PEERS: usize = 300;
+const MAX_BT_MAX_PEERS: usize = 800;
 
 /// HLS 分片并发上限。
 ///
@@ -3828,6 +3831,8 @@ impl TaskManager {
                     "connectedSecs": p.connected_secs,
                     "progress": p.progress,
                     "bitfield": p.bitfield,
+                    "inFlight": p.in_flight,
+                    "pipeline": p.pipeline,
                     "downSpeed": p.down_speed,
                     "upSpeed": p.up_speed,
                     "tcpFails": p.tcp_fails,
