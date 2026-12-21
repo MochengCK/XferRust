@@ -3349,9 +3349,10 @@ impl TorrentEngine {
             }
         }
         // 下载完成后控制文件即失效：删除（aria2 .aria2 语义）。
-        // 「完成后重启」由文件长度兜底检查覆盖。
-        if let Some(ctrl) = self.resume_ctrl_path() {
-            let _ = std::fs::remove_file(&ctrl);
+        // 但做种模式保留完整位图：暂停做种再继续时可直接恢复，
+        // 不必启动后重跑一遍全文件校验（否则进度先归零再爬回 100%）。
+        if !self.config.seed_mode {
+            self.remove_resume_ctrl();
         }
         self.announce_all_sync(Some("completed"));
         tracing::info!("BT 下载完成");
@@ -3914,36 +3915,63 @@ impl TorrentEngine {
     async fn run_seed_mode(self: &Arc<Self>, cancel: &CancellationToken) -> Result<(), String> {
         tracing::info!("进入 seed 模式");
 
+        // 保存完整位图：暂停做种后再开始时 TorrentEngine::new 直接 restore_resume，
+        // 不再重跑全文件哈希校验（校验期间 done=0 会让进度条先归零，也拖慢重连）。
+        if let Some(store) = self.store.lock().unwrap().as_mut() {
+            store.flush_all().ok();
+        }
+        self.save_resume(true);
+
         // seed 时长（秒，0 = 不限时）每 tick 从原子镜像读取：
         // `bt-seed-time` 全局选项热更新立即生效（含正在做种的任务）。
-        // seed_duration 之前被完全忽略（`let _ = dur;`），任务只能
-        // 靠外部 cancel 停止——与文档「seed 模式持续时间（秒，0 = 永久）」不符
         let started_at = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // 在 seed 模式下定期 announce
+        // 进入做种后立即取一轮 peer：finish() 的 completed announce 数值为
+        // numwant=0，不带候选节点。否则恢复做种后要等 tracker 常规间隔
+        // （可达数十分钟）才会重新发现节点，表现为「开始后不连接任何节点」。
         let mut last_announce = Instant::now();
+        self.spawn_announce(None);
+        let mut last_dht = Instant::now();
+        if let Some(dht) = self.dht.lock().unwrap().clone() {
+            self.spawn_dht_lookup(&dht);
+        }
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
+                    // 与下载阶段同一收尾纪律：停后台 → flush 缓存 → 写控制文件，
+                    // 最后通知 tracker stopped。控制文件保留完整位图，恢复时
+                    // 不再重校验，进度条也不会掉落。
+                    self.stop_background();
+                    if let Some(store) = self.store.lock().unwrap().as_mut() {
+                        store.flush_all().ok();
+                    }
+                    self.save_resume(true);
                     self.announce_all_sync(Some("stopped"));
                     return Err("seed 模式已取消".into());
                 }
+                _ = self.peer_kick.notified() => {
+                    // tracker / DHT / PEX 发现新节点：立即拨号，不等整秒 tick
+                    self.connect_pending_seed().await;
+                }
                 _ = tick.tick() => {
-                    // 定期 announce 保持在线（取消优先：暂停不被 tracker I/O 挡住）
-                    let interval = self.last_interval.load(Ordering::Relaxed).max(30);
+                    // 定期 announce 保持在线并持续发现新节点（复用下载阶段的
+                    // 间隔计算，不再被 tracker 返回的长 interval 卡住）
+                    let interval = self.effective_announce_interval();
                     if last_announce.elapsed() >= Duration::from_secs(interval) {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {}
-                            _ = self.announce_all(None) => {}
+                        if self.spawn_announce(None) {
+                            last_announce = Instant::now();
                         }
-                        if cancel.is_cancelled() {
-                            continue; // 下一轮进入取消分支
+                    }
+                    // 做种期间继续 DHT get_peers：只靠 DHT 的种子也能连到新节点
+                    if let Some(dht) = self.dht.lock().unwrap().clone() {
+                        if last_dht.elapsed() >= Duration::from_secs(60) {
+                            self.spawn_dht_lookup(&dht);
+                            last_dht = Instant::now();
                         }
-                        last_announce = Instant::now();
                     }
                     // 接受新连接（被动连接由 spawn_listener 处理）
                     // 主动连接待连接队列中的 peer
@@ -3961,6 +3989,7 @@ impl TorrentEngine {
                                 ratio = self.config.seed_ratio,
                                 "做种分享率达标，正常退出做种"
                             );
+                            self.remove_resume_ctrl();
                             self.announce_all_sync(Some("stopped"));
                             return Ok(());
                         }
@@ -3974,6 +4003,7 @@ impl TorrentEngine {
                             secs = seed_secs,
                             "seed 时长已到，正常退出做种"
                         );
+                        self.remove_resume_ctrl();
                         self.announce_all_sync(Some("stopped"));
                         return Ok(());
                     }
@@ -3993,8 +4023,13 @@ impl TorrentEngine {
         let mut new_peers: Vec<(SocketAddr, Arc<PeerCell>)> = Vec::new();
         {
             let mut pending = self.pending.lock().unwrap();
-            let taken: Vec<(SocketAddr, PeerSource)> =
-                pending.iter().take(need).map(|(a, s)| (*a, *s)).collect();
+            pending.retain(|a, _| !self.is_banned(&a.ip()) && !self.is_antileech_blocked(&a.ip()));
+            let taken: Vec<(SocketAddr, PeerSource)> = pending
+                .iter()
+                .filter(|(a, _)| !is_unroutable(a) && a.port() != 0)
+                .take(need)
+                .map(|(a, s)| (*a, *s))
+                .collect();
             for (a, _) in &taken {
                 pending.remove(a);
             }
@@ -6729,6 +6764,13 @@ impl TorrentEngine {
         let meta = self.meta.read().unwrap();
         let m = meta.as_ref()?;
         Some(xfer_storage::ctrl_path(&self.config.dir.join(&m.info.name)))
+    }
+
+    /// 删除续传控制文件（做种正常结束 / 非做种完成后调用）。
+    fn remove_resume_ctrl(&self) {
+        if let Some(ctrl) = self.resume_ctrl_path() {
+            let _ = std::fs::remove_file(&ctrl);
+        }
     }
 
     /// 启动前校验磁盘已有数据：只标记 SHA-1 通过且所需的分片。

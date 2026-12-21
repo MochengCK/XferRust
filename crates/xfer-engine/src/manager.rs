@@ -7140,6 +7140,7 @@ async fn drive_bt_download(
             loop {
                 iv.tick().await;
                 let p = engine.progress();
+                let verifying = engine.is_verifying();
                 let peers = engine.peers_info();
                 let conn_count = peers.iter().filter(|p| p.connected).count();
                 {
@@ -7148,8 +7149,10 @@ async fn drive_bt_download(
                     // piece store 的那几拍 `progress()` 是 (0, 0)，此时写
                     // `completed` 会把「暂停后继续」的进度先抹成 0、再跳回
                     // 满格（做种任务暂停再开始 = 先 0% 再 100%，用户报的形态）。
-                    // total 非零说明引擎已经知道自己的布局，done 才可信。
-                    if p.total > 0 {
+                    // total 非零说明引擎已经知道自己的布局，done 才可信；
+                    // 已有数据校验期间 done 也是一个会从 0 开始爬的临时值，
+                    // 同样不能拿它覆盖已完成任务的进度。
+                    if p.total > 0 && !verifying {
                         sh.completed = p.done;
                     }
                     // total 只在引擎给出**非零**值时才覆盖。
@@ -7164,8 +7167,8 @@ async fn drive_bt_download(
                     sh.connections = conn_count;
                 }
                 // 无锁同步：speed_ticker / snapshot / stat_raw 优先读原子值
-                // 同上：布局未知前不把进度原子值写低（查询/进度条读它）
-                if p.total > 0 {
+                // 同上：布局未知前 / 已有数据校验期间不把进度原子值写低（查询/进度条读它）
+                if p.total > 0 && !verifying {
                     task.completed_atomic.store(p.done, Ordering::Relaxed);
                 }
                 task.connections_atomic
@@ -7270,18 +7273,16 @@ async fn drive_bt_download(
                     task.set_status(Status::Seeding);
                     tracing::info!(gid = %task.gid, "进入做种状态");
                 }
-                if p.done >= p.total && p.total > 0 {
+                if p.done >= p.total && p.total > 0 && engine.is_seeding() {
                     // 完成后仍在做种时**不能退出轮询**：一旦退出，状态会停在
-                    // Complete，而 `pause` 只接受 Active/Seeding —— 用户点暂停
-                    // 做种会被拒（表现为"暂停后直接变完成任务"）。
-                    if engine.is_seeding() {
-                        if task.shared.lock().unwrap().status != Status::Seeding {
-                            task.set_status(Status::Seeding);
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
+                    // Complete/Active，而 `pause` 只接受 Active/Seeding —— 用户点
+                    // 暂停做种会被拒（表现为"暂停后直接变完成任务"）；状态也可能
+                    // 因抢在 is_seeding 置位前判断而永远不切到 Seeding。
+                    if task.shared.lock().unwrap().status != Status::Seeding {
+                        task.set_status(Status::Seeding);
                     }
-                    break;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
                 }
             }
         }
