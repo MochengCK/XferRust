@@ -125,6 +125,427 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// 下载中文件后缀归一：空串表示不启用；含路径分隔符/NUL 的后缀非法（忽略）。
+fn sanitize_download_suffix(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains('\0') {
+        return String::new();
+    }
+    s.to_string()
+}
+
+/// 解析布尔型全局选项：false/0/no/off 视为关闭，其余非空值视为开启。
+fn option_is_enabled(v: Option<&String>) -> bool {
+    match v {
+        None => false,
+        Some(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            !(t.is_empty() || t == "false" || t == "0" || t == "no" || t == "off")
+        }
+    }
+}
+
+/// 自动分类规则（全局选项 `file-categories` 解析结果）。
+#[derive(Debug, Clone)]
+struct CategoryRule {
+    key: String,
+    folder: String,
+    extensions: Vec<String>,
+}
+
+fn category_rule(key: &str, folder: &str, exts: &[&str]) -> CategoryRule {
+    CategoryRule {
+        key: key.to_string(),
+        folder: folder.to_string(),
+        extensions: exts.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// 与桌面端设置页默认分类一致（未下发 `file-categories` 时的兜底）。
+fn default_file_category_rules() -> Vec<CategoryRule> {
+    vec![
+        category_rule("images", "image-files", &["jpg", "jpeg", "png", "gif", "bmp", "webp", "svg"]),
+        category_rule("documents", "document-files", &["pdf", "doc", "docx", "txt", "rtf", "xls", "xlsx", "ppt", "pptx"]),
+        category_rule("audio", "audio-files", &["mp3", "wav", "flac", "aac", "ogg", "wma"]),
+        category_rule("video", "video-files", &["mp4", "avi", "mkv", "mov", "wmv", "flv", "webm"]),
+        category_rule("archives", "archive-files", &["zip", "rar", "7z", "tar", "gz"]),
+        category_rule("programs", "program-files", &["exe", "msi", "dmg", "pkg", "deb", "rpm"]),
+        category_rule("others", "other-files", &[]),
+    ]
+}
+
+fn parse_file_category_rules(raw: &str) -> Vec<CategoryRule> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return default_file_category_rules();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+        return default_file_category_rules();
+    };
+    let mut rules = Vec::new();
+    for (key, val) in map {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let folder = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&key)
+            .to_string();
+        let extensions = obj
+            .get("extensions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
+        rules.push(CategoryRule {
+            key,
+            folder,
+            extensions,
+        });
+    }
+    if rules.is_empty() {
+        default_file_category_rules()
+    } else {
+        rules
+    }
+}
+
+fn is_safe_category_folder(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().count() == 1
+}
+
+fn category_folder_for(path: &Path, rules: &[CategoryRule]) -> Option<String> {
+    let file_name = path.file_name()?.to_string_lossy();
+    let ext = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if !ext.is_empty() {
+        for rule in rules {
+            if rule.extensions.iter().any(|e| e == &ext) {
+                return Some(rule.folder.clone());
+            }
+        }
+    }
+    if let Some(rule) = rules.iter().find(|r| r.key == "others") {
+        return Some(rule.folder.clone());
+    }
+    Some("others".to_string())
+}
+
+fn is_known_category_folder(name: &str, rules: &[CategoryRule]) -> bool {
+    name == "others" || rules.iter().any(|r| r.folder == name)
+}
+
+/// 单个文件按规则移入同级的分类文件夹；已位于分类目录或目标重名时不动。
+fn categorize_file_with_rules(path: &Path, rules: &[CategoryRule]) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let parent = path.parent()?;
+    let parent_name = parent
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if is_known_category_folder(&parent_name, rules) {
+        return None;
+    }
+    let folder = category_folder_for(path, rules)?;
+    if !is_safe_category_folder(&folder) {
+        tracing::warn!(folder = %folder, "自动分类文件夹名非法，已跳过");
+        return None;
+    }
+    let dest_dir = parent.join(&folder);
+    let file_name = path.file_name()?;
+    let dest = dest_dir.join(file_name);
+    if dest.exists() {
+        tracing::warn!(from = %path.display(), to = %dest.display(), "自动分类目标已存在，保持原文件");
+        return None;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+        tracing::warn!(dir = %dest_dir.display(), error = %e, "创建分类目录失败");
+        return None;
+    }
+    match std::fs::rename(path, &dest) {
+        Ok(()) => Some(dest),
+        Err(e) => {
+            tracing::warn!(from = %path.display(), to = %dest.display(), error = %e, "移动文件到分类目录失败");
+            None
+        }
+    }
+}
+
+/// 路径去掉末尾的下载中后缀（仅文件名部分），不合法返回 None。
+fn strip_download_suffix_from_path(path: &Path, suffix: &str) -> Option<PathBuf> {
+    if suffix.is_empty() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_string();
+    if !name.ends_with(suffix.as_str()) || name.len() <= suffix.len() {
+        return None;
+    }
+    let trimmed = &name[..name.len() - suffix.len()];
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(path.with_file_name(trimmed))
+}
+
+/// 完成产物重名时按桌面端习惯生成 `name (1).ext` 的可用路径。
+fn unique_completed_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let Some(name_os) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let name = name_os.to_string_lossy().to_string();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 1..1000 {
+        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 清理旧（带后缀）路径旁遗留的控制文件/分片目录。
+fn cleanup_old_control_files(path: &Path) {
+    let _ = std::fs::remove_file(xfer_http::ctrl_path(path));
+    let _ = std::fs::remove_file(xfer_sftp::ctrl_path(path));
+    let seg = xfer_http::playlist_seg_dir(path);
+    if seg.is_dir() {
+        let _ = std::fs::remove_dir_all(&seg);
+    }
+}
+
+/// 将文件修改时间设为当前时刻（即下载完成时刻）。
+fn set_file_mtime_now(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now();
+    file.set_times(std::fs::FileTimes::new().set_accessed(now).set_modified(now))
+        .is_ok()
+}
+
+/// 在 PATH 中查找可执行文件（Windows 额外尝试常见扩展名）。
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if cfg!(target_os = "windows") {
+            for ext in ["exe", "cmd", "bat"] {
+                let c = dir.join(format!("{program}.{ext}"));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn security_scan_result(
+    status: &str,
+    file_path: &str,
+    reason: Option<&str>,
+    code: Option<i32>,
+    error: Option<String>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), json!(status));
+    obj.insert("filePath".into(), json!(file_path));
+    if let Some(r) = reason {
+        obj.insert("reason".into(), json!(r));
+    }
+    if let Some(c) = code {
+        obj.insert("code".into(), json!(c));
+    }
+    if let Some(e) = error {
+        if !e.is_empty() {
+            obj.insert("error".into(), json!(e));
+        }
+    }
+    Value::Object(obj)
+}
+
+/// 构建扫描命令；工具缺失/平台不支持时直接返回 skipped 结果。
+fn build_security_scan_command(
+    path: &Path,
+    tool: &str,
+    custom: &str,
+) -> Result<(std::process::Command, &'static str), Value> {
+    let file_path = path.to_string_lossy().to_string();
+    if tool == "custom" {
+        let custom_trim = custom.trim();
+        let custom_path = Path::new(custom_trim);
+        if custom_trim.is_empty() || !custom_path.exists() {
+            return Err(security_scan_result(
+                "failed",
+                &file_path,
+                Some("custom-tool-not-found"),
+                None,
+                None,
+            ));
+        }
+        let ext = custom_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let cmd = if cfg!(target_os = "windows") && (ext == "bat" || ext == "cmd") {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(custom_path).arg(path);
+            c
+        } else {
+            let mut c = std::process::Command::new(custom_path);
+            c.arg(path);
+            c
+        };
+        return Ok((cmd, "custom"));
+    }
+    if cfg!(target_os = "windows") {
+        let candidates = [
+            r"C:/Program Files/Windows Defender/MpCmdRun.exe",
+            r"C:/Program Files (x86)/Windows Defender/MpCmdRun.exe",
+        ];
+        let Some(mp) = candidates.iter().find(|p| Path::new(p).is_file()) else {
+            return Err(security_scan_result(
+                "skipped",
+                &file_path,
+                Some("defender-tool-not-found"),
+                None,
+                None,
+            ));
+        };
+        let mut cmd = std::process::Command::new(*mp);
+        cmd.args(["-Scan", "-ScanType", "3", "-File"]).arg(path);
+        Ok((cmd, "windows"))
+    } else if cfg!(target_os = "macos") {
+        let mut cmd = std::process::Command::new("xattr");
+        cmd.args(["-p", "com.apple.quarantine"]).arg(path);
+        Ok((cmd, "macos"))
+    } else if cfg!(target_os = "linux") {
+        let Some(clam) = find_in_path("clamscan") else {
+            return Err(security_scan_result(
+                "skipped",
+                &file_path,
+                Some("clamscan-not-installed"),
+                None,
+                None,
+            ));
+        };
+        let mut cmd = std::process::Command::new(clam);
+        cmd.arg("--no-summary").arg(path);
+        Ok((cmd, "linux"))
+    } else {
+        Err(security_scan_result(
+            "skipped",
+            &file_path,
+            Some("unsupported-platform"),
+            None,
+            None,
+        ))
+    }
+}
+
+/// 同步执行安全扫描命令并归一化为状态对象（放 blocking 线程池调用）。
+fn run_security_scan_command(path: &Path, tool: &str, custom: &str) -> Value {
+    let file_path = path.to_string_lossy().to_string();
+    if !path.exists() {
+        return security_scan_result(
+            "failed",
+            &file_path,
+            Some("file-not-found"),
+            None,
+            None,
+        );
+    }
+    let (mut cmd, kind) = match build_security_scan_command(path, tool, custom) {
+        Ok(v) => v,
+        Err(v) => return v,
+    };
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            if kind == "linux" && e.kind() == std::io::ErrorKind::NotFound {
+                return security_scan_result(
+                    "skipped",
+                    &file_path,
+                    Some("clamscan-not-installed"),
+                    None,
+                    None,
+                );
+            }
+            return security_scan_result(
+                "failed",
+                &file_path,
+                Some("process-error"),
+                None,
+                Some(e.to_string()),
+            );
+        }
+    };
+    let code = output.status.code();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let (status, reason) = match kind {
+        "custom" => match code {
+            Some(0) => ("success", None),
+            Some(1) => ("failed", Some("virus-detected")),
+            _ => ("failed", Some("scan-error")),
+        },
+        "macos" => {
+            if code == Some(0) {
+                ("failed", Some("quarantine-flag"))
+            } else {
+                ("success", None)
+            }
+        }
+        "windows" => match code {
+            Some(0) => ("success", None),
+            Some(2) => ("failed", Some("virus-detected")),
+            _ => ("failed", Some("scan-error")),
+        },
+        _ => match code {
+            Some(0) => ("success", None),
+            Some(1) => ("failed", Some("virus-detected")),
+            _ => ("failed", Some("scan-error")),
+        },
+    };
+    let error = if matches!(reason, Some("scan-error") | Some("process-error")) && !stderr.is_empty()
+    {
+        Some(stderr)
+    } else {
+        None
+    };
+    security_scan_result(status, &file_path, reason, code, error)
+}
+
 /// 订阅源刷新的同步语义（调用方持有 Inner 锁）：
 /// 远程列表 `remote` 与该订阅源在全局列表中的现状对齐。
 ///
@@ -1036,6 +1457,13 @@ impl TaskManager {
                 checksum,
                 task_opts,
             ));
+            // 恢复完成收尾状态（下载中后缀 + 安全检测结果）
+            if let Some(sfx) = t["appliedDownloadSuffix"].as_str().filter(|s| !s.is_empty()) {
+                *task.applied_download_suffix.lock().unwrap() = Some(sfx.to_string());
+            }
+            if t["securityScan"].is_object() {
+                *task.security_scan.lock().unwrap() = Some(t["securityScan"].clone());
+            }
             // 恢复 BT 相关字段
             {
                 let bt_trackers: Vec<String> = t["btTrackers"]
@@ -1233,6 +1661,10 @@ impl TaskManager {
                     "btBitfield": bt_bf_hex,
                     "httpNumPieces": http_num_pieces,
                     "httpPieceLen": http_piece_len,
+                    // 完成收尾现场：下载中后缀（重启续传完成后据此剥离）与
+                    // 安全检测结果（已完成任务重启后仍可显示检测标签）
+                    "appliedDownloadSuffix": t.applied_download_suffix.lock().unwrap().clone(),
+                    "securityScan": t.security_scan.lock().unwrap().clone().unwrap_or(Value::Null),
                     // 直播录制身份与已录时长：重启后卡片仍按"录制任务"呈现
                     // （保留录制图标 + 状态 + 已录制 横杠行；完成/暂停的录制
                     // 不会因为重启就回落到普通任务的形态）
@@ -1472,6 +1904,20 @@ impl TaskManager {
             }
         };
         ticker.abort();
+
+        // 引擎端完成收尾（下载中后缀剥离 / 自动分类 / 修改时间为完成时刻 /
+        // 自动安全检测）：在状态转 Complete、发出完成事件之前落定，
+        // 前端拿到的 task.files/path 即最终产物路径。
+        let finalize_now = match &failure {
+            Ok(()) => true,
+            Err(f) if f.is_cancelled() => {
+                matches!(*task.intent.lock().unwrap(), Intent::StopSeeding)
+            }
+            _ => false,
+        };
+        if finalize_now {
+            self.finalize_completed_task(&task).await;
+        }
 
         let (event, terminal) = {
             let mut sh = task.shared.lock().unwrap();
@@ -1899,10 +2345,23 @@ impl TaskManager {
     /// 停止做种：BT 做种中的任务手动停止 → 任务转完成。
     /// 仅对 Seeding 状态有效（与 pause 不同：pause 保留做种可恢复性，
     /// stop_seeding 是彻底结束做种转为 Complete）。
+    ///
+    /// 兼容下载刚完成、进度轮询还没把状态写成 Seeding 的瞬时窗口：
+    /// 此时任务仍为 Active 但数据已完整（seeder，前端已显示为做种中），
+    /// 同样按 StopSeeding 收尾转 Complete，避免点「停止做种」反而报
+    /// 「任务未处于做种状态」。
     pub fn stop_seeding(&self, gid: &Gid) -> Result<(), String> {
         let task = self.task_of(gid)?;
-        if task.status() != Status::Seeding {
-            return Err("任务未处于做种状态".into());
+        let status = task.status();
+        if status != Status::Seeding {
+            let completed = {
+                let sh = task.shared.lock().unwrap();
+                sh.total_len.is_some_and(|t| t > 0 && sh.completed >= t)
+            };
+            let is_bt = task.bt_meta.lock().unwrap().is_some();
+            if !(status == Status::Active && is_bt && completed) {
+                return Err("任务未处于做种状态".into());
+            }
         }
         *task.intent.lock().unwrap() = Intent::StopSeeding;
         task.cancel.read().unwrap().cancel();
@@ -2872,6 +3331,257 @@ impl TaskManager {
             .unwrap_or(true)
     }
 
+    /// 下载中文件后缀（全局选项 `downloading-file-suffix`；空 = 不启用）。
+    fn downloading_file_suffix(&self) -> String {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        sanitize_download_suffix(g.get("downloading-file-suffix").map(String::as_str).unwrap_or(""))
+    }
+
+    /// 下载完成后自动分类（`auto-categorize-files`，默认关）。
+    fn auto_categorize_files_enabled(&self) -> bool {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        option_is_enabled(g.get("auto-categorize-files"))
+    }
+
+    /// 下载完成后把文件修改时间设为完成时刻（`set-file-mtime-on-complete`）。
+    fn set_file_mtime_on_complete_enabled(&self) -> bool {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        option_is_enabled(g.get("set-file-mtime-on-complete"))
+    }
+
+    /// 自动分类规则（全局选项 `file-categories` JSON；缺失/非法用内置默认规则）。
+    fn file_categories_rules(&self) -> Vec<CategoryRule> {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        let raw = g
+            .get("file-categories")
+            .cloned()
+            .unwrap_or_default();
+        parse_file_category_rules(&raw)
+    }
+
+    /// 安全检测配置：(启用, 工具 system/custom, 自定义工具路径)。
+    fn security_scan_options(&self) -> (bool, String, String) {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        let enabled = option_is_enabled(g.get("enable-security-scan"));
+        let tool = g
+            .get("security-scan-tool")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "system" || s == "custom")
+            .unwrap_or_else(|| "system".to_string());
+        let custom = g
+            .get("custom-security-scan-path")
+            .cloned()
+            .unwrap_or_default();
+        (enabled, tool, custom)
+    }
+
+    /// 产物路径变化（剥后缀 / 自动分类）后同步路径占用与任务对外字段。
+    fn remember_task_path_move(&self, task: &Arc<Task>, old: &Path, new: &Path) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.claims.remove(old);
+            inner.claims.insert(new.to_path_buf());
+        }
+        {
+            let mut sh = task.shared.lock().unwrap();
+            sh.path = Some(new.to_path_buf());
+            sh.filename = new.file_name().map(|s| s.to_string_lossy().to_string());
+        }
+        tracing::info!(
+            gid = %task.gid,
+            from = %old.display(),
+            to = %new.display(),
+            "完成产物已重定位"
+        );
+    }
+
+    /// BT 任务的实际数据文件列表（单文件任务一项；多文件含种子顶层目录）。
+    fn completed_data_files(&self, task: &Arc<Task>) -> Vec<PathBuf> {
+        let meta = task.bt_meta.lock().unwrap().clone();
+        let Some(meta) = meta else {
+            return Vec::new();
+        };
+        if !meta.info.multi_file {
+            return vec![task.dir.join(&meta.info.name)];
+        }
+        let root = task.dir.join(&meta.info.name);
+        let mut out = Vec::new();
+        for f in &meta.info.files {
+            if f.is_padding {
+                continue;
+            }
+            let mut p = root.clone();
+            let mut safe = true;
+            for seg in &f.path {
+                if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+                    safe = false;
+                    break;
+                }
+                p.push(seg);
+            }
+            if safe {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// 下载完成收尾（引擎端执行，成功后、转 Complete 之前调用）：
+    /// ① 剥离下载中文件后缀；② 自动分类移动；③ 设置文件修改时间为完成时刻；
+    /// ④ 按设置启动后台安全检测。任一步失败只告警，不影响任务完成。
+    async fn finalize_completed_task(self: &Arc<Self>, task: &Arc<Task>) {
+        let is_bt = matches!(task.kind, TaskKind::Bt)
+            || task.bt_meta.lock().unwrap().is_some();
+        let stored_suffix = task.applied_download_suffix.lock().unwrap().clone();
+        let suffix = match stored_suffix {
+            Some(s) => s,
+            None => self.downloading_file_suffix(),
+        };
+        let auto_cat = self.auto_categorize_files_enabled();
+        let rules = if auto_cat {
+            self.file_categories_rules()
+        } else {
+            Vec::new()
+        };
+        let set_mtime = self.set_file_mtime_on_complete_enabled();
+
+        if !is_bt {
+            let current = task.shared.lock().unwrap().path.clone();
+            if let Some(path) = current {
+                let mut current_path = path;
+                // ① 剥离下载中后缀（写入时带 suffix，完成后改回正式名）
+                if !suffix.is_empty() {
+                    if let Some(stripped) =
+                        strip_download_suffix_from_path(&current_path, &suffix)
+                    {
+                        let target = unique_completed_path(&stripped);
+                        match std::fs::rename(&current_path, &target) {
+                            Ok(()) => {
+                                cleanup_old_control_files(&current_path);
+                                self.remember_task_path_move(task, &current_path, &target);
+                                current_path = target;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    gid = %task.gid,
+                                    from = %current_path.display(),
+                                    to = %target.display(),
+                                    error = %e,
+                                    "剥离下载中后缀重命名失败"
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = task.applied_download_suffix.lock().unwrap().take();
+                // ② 自动分类
+                if auto_cat && !rules.is_empty() {
+                    if let Some(moved) = categorize_file_with_rules(&current_path, &rules) {
+                        self.remember_task_path_move(task, &current_path, &moved);
+                        current_path = moved;
+                    }
+                }
+                // ③ 修改时间 = 完成时刻
+                if set_mtime && !set_file_mtime_now(&current_path) {
+                    tracing::warn!(
+                        gid = %task.gid,
+                        path = %current_path.display(),
+                        "设置文件修改时间失败"
+                    );
+                }
+            } else {
+                let _ = task.applied_download_suffix.lock().unwrap().take();
+            }
+        } else {
+            let single_file = !task
+                .bt_meta
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.info.multi_file)
+                .unwrap_or(false);
+            for path in self.completed_data_files(task) {
+                if !path.exists() {
+                    continue;
+                }
+                let original = path.clone();
+                let mut current_path = path;
+                if auto_cat && !rules.is_empty() {
+                    if let Some(moved) = categorize_file_with_rules(&current_path, &rules) {
+                        if single_file {
+                            self.remember_task_path_move(task, &original, &moved);
+                        }
+                        current_path = moved;
+                    }
+                }
+                if set_mtime && !set_file_mtime_now(&current_path) {
+                    tracing::warn!(
+                        gid = %task.gid,
+                        path = %current_path.display(),
+                        "设置文件修改时间失败"
+                    );
+                }
+            }
+        }
+
+        // ④ 安全检测（启用时后台执行，不阻塞任务转完成）。
+        // BT 进入做种时会先收尾一次、停止做种后还会再走到这里：已扫描过
+        // 不再重复扫描。
+        let already_scanned = task.security_scan.lock().unwrap().is_some();
+        if !already_scanned {
+            let scan_path = task.shared.lock().unwrap().path.clone();
+            self.spawn_security_scan(task, scan_path);
+        }
+    }
+
+    /// 启动后台安全扫描并把结果写入 `task.security_scan`（供 tellStatus 轮询）。
+    fn spawn_security_scan(self: &Arc<Self>, task: &Arc<Task>, path: Option<PathBuf>) {
+        let (enabled, tool, custom) = self.security_scan_options();
+        if !enabled {
+            *task.security_scan.lock().unwrap() = None;
+            return;
+        }
+        let file_path = match path {
+            Some(p) => p,
+            None => {
+                *task.security_scan.lock().unwrap() = Some(security_scan_result(
+                    "failed",
+                    "",
+                    Some("file-not-found"),
+                    None,
+                    None,
+                ));
+                return;
+            }
+        };
+        let display = file_path.to_string_lossy().to_string();
+        *task.security_scan.lock().unwrap() =
+            Some(security_scan_result("running", &display, None, None, None));
+        let task_clone = task.clone();
+        tokio::spawn(async move {
+            let p = file_path.clone();
+            let tool_for_task = tool.clone();
+            let custom_for_task = custom.clone();
+            let display_for_err = display.clone();
+            let result = match tokio::task::spawn_blocking(move || {
+                run_security_scan_command(&p, &tool_for_task, &custom_for_task)
+            })
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => security_scan_result(
+                    "failed",
+                    &display_for_err,
+                    Some("process-error"),
+                    None,
+                    Some(e.to_string()),
+                ),
+            };
+            *task_clone.security_scan.lock().unwrap() = Some(result);
+            tracing::info!(gid = %task_clone.gid, "安全检测完成");
+        });
+    }
+
     fn resolve_path(&self, task: &Arc<Task>, probe: &xfer_http::Probe) -> PathBuf {
         // 暂停恢复：沿用已解析路径
         if let Some(p) = task.shared.lock().unwrap().path.clone() {
@@ -2988,19 +3698,34 @@ impl TaskManager {
     where
         F: Fn(u64, &Path) -> bool,
     {
+        // 下载中文件后缀（`downloading-file-suffix`）：引擎落盘文件实际写到
+        // `<正式名><suffix>`，完成收尾时再剥离回正式名。重名冲突按**正式名**
+        // 判定（磁盘上已有的正式文件或正在写占用的文件名都算冲突）。
+        let suffix = self.downloading_file_suffix();
         let mut n = 0usize;
         loop {
-            let name = if n == 0 {
+            let raw_name = if n == 0 {
                 base_name.clone()
             } else {
                 rename_with_counter(&base_name, n)
             };
-            let candidate = task.dir.join(&name);
+            let (final_name, actual_name) = if suffix.is_empty() {
+                (raw_name.clone(), raw_name.clone())
+            } else if raw_name.len() > suffix.len() && raw_name.ends_with(suffix.as_str()) {
+                // 旧调用方把后缀拼进了 out：不重复叠加，完成时剥掉
+                (raw_name[..raw_name.len() - suffix.len()].to_string(), raw_name.clone())
+            } else {
+                (raw_name.clone(), format!("{raw_name}{suffix}"))
+            };
+            let final_path = task.dir.join(&final_name);
+            let candidate = task.dir.join(&actual_name);
             let existing = existing_len(&candidate);
-            let disk_conflict = !can_resume(existing, &candidate) && existing > 0;
+            let final_exists = candidate != final_path && existing_len(&final_path) > 0;
+            let disk_conflict = final_exists || (!can_resume(existing, &candidate) && existing > 0);
             let claimed = {
                 let mut inner = self.inner.lock().unwrap();
-                let claimed = inner.claims.contains(&candidate);
+                let claimed = inner.claims.contains(&candidate)
+                    || (candidate != final_path && inner.claims.contains(&final_path));
                 if !claimed && !disk_conflict {
                     inner.claims.insert(candidate.clone());
                 }
@@ -3009,7 +3734,14 @@ impl TaskManager {
             if !claimed && !disk_conflict {
                 let mut sh = task.shared.lock().unwrap();
                 sh.path = Some(candidate.clone());
-                sh.filename = Some(name);
+                sh.filename = Some(actual_name.clone());
+                drop(sh);
+                *task.applied_download_suffix.lock().unwrap() =
+                    if actual_name != final_name {
+                        Some(suffix.clone())
+                    } else {
+                        None
+                    };
                 return candidate;
             }
             n += 1;
@@ -3084,6 +3816,24 @@ impl TaskManager {
                     Value::Null => false,
                     _ => v.to_string() != "false" && v.to_string() != "0",
                 };
+                continue;
+            }
+            if k == "file-categories" {
+                // 文件分类规则：前端下发 JSON 字符串（或对象），原样落盘；
+                // 非法 JSON 告警跳过，不拖垮整批 changeOptions。
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Object(_) => v.to_string(),
+                    _ => {
+                        tracing::warn!(option = %k, "file-categories 必须是 JSON 对象或字符串，已忽略该键");
+                        continue;
+                    }
+                };
+                if serde_json::from_str::<Value>(text.trim()).is_err() {
+                    tracing::warn!(option = %k, "file-categories JSON 解析失败，已忽略该键");
+                    continue;
+                }
+                inner.global_options.insert(k.clone(), text);
                 continue;
             }
             let v = match v {
@@ -3165,6 +3915,12 @@ impl TaskManager {
                     | "hls-write-mode"
                     | "hls-live-stall-timeout"
                     | "flv-live-stall-timeout"
+                    | "downloading-file-suffix"
+                    | "auto-categorize-files"
+                    | "set-file-mtime-on-complete"
+                    | "enable-security-scan"
+                    | "security-scan-tool"
+                    | "custom-security-scan-path"
             ) {
                 // HTTP 分片参数 / BT 连接参数 / BT 做种配置 / 网络发现开关
                 // / 磁力存种子 / 磁盘缓存 / HTTP 续传与客户端配置 / HLS
@@ -3216,6 +3972,34 @@ impl TaskManager {
                 }
                 if k == "disk-cache" && parse_size_bytes(&v).is_none() {
                     tracing::warn!(value = %v, "disk-cache 取值无效（应为字节数或 K/M/G 后缀），已忽略该键");
+                    continue;
+                }
+                if k == "downloading-file-suffix" {
+                    let cleaned = sanitize_download_suffix(&v);
+                    if cleaned != v.trim() {
+                        tracing::warn!(value = %v, "downloading-file-suffix 含非法字符，已按禁用处理");
+                        inner.global_options.insert(k.clone(), cleaned);
+                        continue;
+                    }
+                    inner.global_options.insert(k.clone(), cleaned);
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "auto-categorize-files"
+                        | "set-file-mtime-on-complete"
+                        | "enable-security-scan"
+                ) && !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                ) {
+                    tracing::warn!(option = %k, value = %v, "布尔选项取值无效，已忽略该键");
+                    continue;
+                }
+                if k == "security-scan-tool"
+                    && !matches!(v.trim().to_ascii_lowercase().as_str(), "system" | "custom")
+                {
+                    tracing::warn!(value = %v, "security-scan-tool 取值无效（应为 system/custom），已忽略该键");
                     continue;
                 }
                 if k == "bt-seed-time" {
@@ -5837,7 +6621,7 @@ async fn speed_ticker(task: Arc<Task>, events: broadcast::Sender<EngineEvent>) {
 
 /// BT 下载驱动：创建引擎、1Hz 进度上报、等待完成/取消。
 async fn drive_bt_download(
-    _mgr: &TaskManager,
+    _mgr: &Arc<TaskManager>,
     task: &Arc<Task>,
     cancel: &CancellationToken,
 ) -> Result<(), TaskFailure> {
@@ -5992,6 +6776,7 @@ async fn drive_bt_download(
         let engine = engine.clone();
         let task = task.clone();
         let cancel = cancel.clone();
+        let mgr = _mgr.clone();
         async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -6118,8 +6903,13 @@ async fn drive_bt_download(
                         break;
                     }
                 }
-                // 下载完成进入做种阶段：状态转 Seeding（非终态，仍活跃）
-                if engine.is_seeding() && task.shared.lock().unwrap().status != Status::Seeding {
+                // 下载完成进入做种阶段：先做引擎端完成收尾（后缀/分类/
+                // 修改时间/安全检测），再转 Seeding（非终态，仍活跃）。
+                // 做种可能持续很久（keep-seeding），不能等到停止做种才收尾。
+                let need_seed_finalize = engine.is_seeding()
+                    && task.shared.lock().unwrap().status != Status::Seeding;
+                if need_seed_finalize {
+                    mgr.finalize_completed_task(&task).await;
                     task.set_status(Status::Seeding);
                     tracing::info!(gid = %task.gid, "进入做种状态");
                 }

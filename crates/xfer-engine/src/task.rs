@@ -363,6 +363,12 @@ pub struct Task {
     /// 重启续传后均值不漂移。
     pub avg_active_ms: AtomicU64,
     pub avg_bytes: AtomicU64,
+    /// 本次落盘时实际附加的「下载中文件后缀」（Some = 完成收尾时需剥离并改回正式名）。
+    /// 记录在任务上而不是仅看全局选项：用户可能在下载途中改了后缀设置。
+    pub applied_download_suffix: Mutex<Option<String>>,
+    /// 引擎侧「下载完成后自动安全检测」状态（None = 未启用/未执行）。
+    /// 结构见 `run_security_scan`：{ status, reason?, filePath, code?, error? }。
+    pub security_scan: Mutex<Option<Value>>,
 }
 
 impl Task {
@@ -435,6 +441,8 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            applied_download_suffix: Mutex::new(None),
+            security_scan: Mutex::new(None),
         }
     }
 
@@ -512,6 +520,8 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            applied_download_suffix: Mutex::new(None),
+            security_scan: Mutex::new(None),
         }
     }
 
@@ -584,6 +594,8 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            applied_download_suffix: Mutex::new(None),
+            security_scan: Mutex::new(None),
         }
     }
 
@@ -1198,6 +1210,10 @@ pub fn status_json(task: &Task) -> Value {
         );
         m.insert("infoHash".into(), json!(info_hash));
     }
+    // 引擎侧自动安全检测状态（仅启用/已执行时存在）
+    if let Some(scan) = task.security_scan.lock().unwrap().clone() {
+        m.insert("securityScan".into(), scan);
+    }
     Value::Object(m)
 }
 
@@ -1309,7 +1325,7 @@ pub fn status_json_native(task: &Task) -> Value {
     let verify_checked = task.bt_verify_checked.load(Ordering::Relaxed);
     let verify_verified = task.bt_verify_verified.load(Ordering::Relaxed);
     let verify_total = task.bt_verify_total.load(Ordering::Relaxed);
-    json!({
+    let mut out = json!({
         "gid": s.gid,
         "status": s.status.as_str(),
         "totalLength": s.total_len.unwrap_or(0),
@@ -1363,7 +1379,13 @@ pub fn status_json_native(task: &Task) -> Value {
         // BT 标识：bittorrent 对象（前端任务命名 / BT 识别依赖）与 infoHash
         "infoHash": hash,
         "bittorrent": bittorrent_json(task, hash.as_deref()),
-    })
+    });
+    if let Some(scan) = task.security_scan.lock().unwrap().clone() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("securityScan".into(), scan);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
