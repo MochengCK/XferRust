@@ -125,6 +125,152 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// 任务优先度上限（与前端输入框一致；0 = 普通任务）。
+const MAX_TASK_PRIORITY: u64 = 999;
+
+/// 归一镜像站点：允许用户输入 `https://host/` 这种带协议/斜杠的形式。
+fn normalize_mirror_host(raw: &str) -> String {
+    let mut s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        s = s[8..].trim();
+    } else if lower.starts_with("http://") {
+        s = s[7..].trim();
+    }
+    s.trim_end_matches('/').trim().to_string()
+}
+
+/// 解析 `github-mirror-urls`：支持 JSON 数组字符串或换行/逗号/分号分隔文本。
+fn parse_github_mirror_hosts(raw: &str) -> Vec<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<String> = if text.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
+    } else {
+        text.split(|c| c == '\n' || c == '\r' || c == ',' || c == ';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    items
+        .into_iter()
+        .map(|s| normalize_mirror_host(&s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 判断 URL 是否 GitHub 资源（与桌面端 shared/utils/github-mirror.js 同口径）。
+fn is_github_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("github.com")
+        || lower.contains("raw.githubusercontent.com")
+        || lower.contains("github.io")
+}
+
+/// 将 GitHub URL 重写为镜像 URL（与桌面端转换规则保持一致）。
+fn convert_to_github_mirror_url(url: &str, mirror: &str) -> String {
+    let clean = normalize_mirror_host(mirror);
+    if clean.is_empty() {
+        return url.to_string();
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut tail = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        tail.push('?');
+        tail.push_str(q);
+    }
+    if let Some(f) = parsed.fragment() {
+        tail.push('#');
+        tail.push_str(f);
+    }
+    if host == "github.com" {
+        if parsed.path().contains("/releases/download/") {
+            return format!("https://{clean}/{url}");
+        }
+        return format!("https://{clean}/https://github.com{tail}");
+    }
+    if host == "raw.githubusercontent.com" {
+        return format!("https://{clean}/https://raw.githubusercontent.com{tail}");
+    }
+    if host.ends_with(".github.io") {
+        return format!("https://{clean}/https://{host}{tail}");
+    }
+    url.to_string()
+}
+
+/// 展开单条 URI：GitHub 资源先列出镜像地址（按用户配置顺序），末尾保留原始
+/// 地址兜底；非 GitHub 地址原样返回。
+fn expand_github_mirror_urls(url: &str, use_mirror: bool, mirrors: &[String]) -> Vec<String> {
+    if !is_github_url(url) {
+        return vec![url.to_string()];
+    }
+    let mut urls: Vec<String> = Vec::new();
+    if use_mirror {
+        for mirror in mirrors {
+            let converted = convert_to_github_mirror_url(url, mirror);
+            if converted != url && !urls.contains(&converted) {
+                urls.push(converted);
+            }
+        }
+    }
+    if !urls.iter().any(|u| u == url) {
+        urls.push(url.to_string());
+    }
+    urls
+}
+
+/// GitHub 镜像展开后给多源任务补默认并发参数（等价旧桌面端在收尾前套用的
+/// multimirror 默认值）：连接数 16、每服务器连接数上限按全局设置封顶、
+/// 最小分片 4M。仅补齐/提升低于默认值的项，不覆盖用户显式调的更高值。
+fn apply_github_mirror_defaults(
+    task_opts: &mut HashMap<String, String>,
+    global_max_per_server: Option<usize>,
+) {
+    if !task_opts.contains_key("uri-selector") {
+        task_opts.insert("uri-selector".into(), "multimirror".into());
+    }
+    let split = task_opts
+        .get("split")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let split = if split < 8 {
+        task_opts.insert("split".into(), "16".into());
+        16
+    } else {
+        split
+    };
+    let mut max_per = (split / 2).max(4);
+    if let Some(cap) = global_max_per_server.filter(|n| *n > 0) {
+        max_per = max_per.min(cap);
+    }
+    let existing_max = task_opts
+        .get("max-connection-per-server")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if existing_max < max_per {
+        task_opts.insert("max-connection-per-server".into(), max_per.to_string());
+    }
+    let has_min_split = task_opts
+        .get("min-split-size")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_min_split {
+        task_opts.insert("min-split-size".into(), "4M".into());
+    }
+}
+
+fn parse_task_priority(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|n| n.min(MAX_TASK_PRIORITY))
+}
+
 /// 下载中文件后缀归一：空串表示不启用；含路径分隔符/NUL 的后缀非法（忽略）。
 fn sanitize_download_suffix(raw: &str) -> String {
     let s = raw.trim();
@@ -1457,6 +1603,10 @@ impl TaskManager {
                 checksum,
                 task_opts,
             ));
+            // 恢复任务优先度（新会话有显式 priority 字段；旧会话由 options 派生）
+            if let Some(p) = t["priority"].as_u64() {
+                task.set_priority(p);
+            }
             // 恢复完成收尾状态（下载中后缀 + 安全检测结果）
             if let Some(sfx) = t["appliedDownloadSuffix"].as_str().filter(|s| !s.is_empty()) {
                 *task.applied_download_suffix.lock().unwrap() = Some(sfx.to_string());
@@ -1657,6 +1807,7 @@ impl TaskManager {
                     }),
                     "awaitingSelection": t.awaiting_selection.load(Ordering::SeqCst),
                     "selectedFiles": t.selected_files.lock().unwrap().clone(),
+                    "priority": t.priority(),
                     // 分片位图持久化：重启后 UI 分片展示不复丢失
                     "btBitfield": bt_bf_hex,
                     "httpNumPieces": http_num_pieces,
@@ -1814,19 +1965,43 @@ impl TaskManager {
                 if downloading >= inner.max_concurrent {
                     break;
                 }
-                let Some(gid) = inner.queue.front().cloned() else {
+                // 等待队列按任务优先度挑选（高优先度先启动；同优先度保持入队顺序）。
+                // `task-priority-enabled=false` 时退化为队首 FIFO。
+                let priority_on = inner
+                    .global_options
+                    .get("task-priority-enabled")
+                    .map(|v| {
+                        !matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "false" | "0" | "no" | "off"
+                        )
+                    })
+                    .unwrap_or(true);
+                let mut chosen: Option<(usize, Arc<Task>)> = None;
+                let mut best_priority: u64 = 0;
+                for (idx, gid) in inner.queue.iter().enumerate() {
+                    let Some(task) = inner.tasks.get(gid).cloned() else {
+                        continue;
+                    };
+                    if task.status() != Status::Waiting {
+                        // 状态已被 pause/remove 转移，忽略残留队列项
+                        continue;
+                    }
+                    let p = if priority_on { task.priority() } else { 0 };
+                    if chosen.is_none() || p > best_priority {
+                        best_priority = p;
+                        chosen = Some((idx, task));
+                        if !priority_on || best_priority >= MAX_TASK_PRIORITY {
+                            break;
+                        }
+                    }
+                }
+                let Some((idx, task)) = chosen else {
                     break;
                 };
-                let Some(task) = inner.tasks.get(&gid).cloned() else {
-                    inner.queue.pop_front();
-                    continue;
+                let Some(gid) = inner.queue.remove(idx) else {
+                    break;
                 };
-                if task.status() != Status::Waiting {
-                    // 状态已被 pause/remove 转移，跳过残留队列项
-                    inner.queue.pop_front();
-                    continue;
-                }
-                inner.queue.pop_front();
                 inner.active.insert(gid);
                 task.set_status(Status::Active);
                 started.push(task);
@@ -2049,6 +2224,9 @@ impl TaskManager {
         if let Some(m) = uris.iter().find(|u| u.trim().starts_with("magnet:")) {
             return self.add_magnet(m, options, position);
         }
+        // GitHub 镜像：引擎侧展开为「镜像地址 + 原始地址兜底」多源任务，
+        // 并把并发参数补到多源默认值（等价旧应用端在添加前的改写）。
+        let (uris, mirror_expanded) = self.expand_github_mirror_uris(uris);
         let opts = options.as_object().cloned().unwrap_or_default();
         let dir = match opts.get("dir").and_then(Value::as_str) {
             Some(d) => normalize_dir(d),
@@ -2063,7 +2241,10 @@ impl TaskManager {
             .and_then(Value::as_str)
             .and_then(parse_checksum_option);
         // 任务级选项（split / min-split-size 等，下载时与全局合并）
-        let task_opts = collect_task_options(&opts);
+        let mut task_opts = collect_task_options(&opts);
+        if mirror_expanded {
+            apply_github_mirror_defaults(&mut task_opts, self.global_max_connection_per_server());
+        }
         // 任务种类：`.m3u8` / `.m3u` 走 HLS 播放列表驱动（可用 hls=false
         // 强制按普通 HTTP 下载），其余一律普通 HTTP。
         let kind = detect_kind(&uris, &task_opts);
@@ -2705,7 +2886,15 @@ impl TaskManager {
         };
         let split = num("split", DEFAULT_SPLIT_CONNECTIONS);
         let max_conn = num("max-connection-per-server", DEFAULT_SPLIT_CONNECTIONS);
-        let connections = split.min(max_conn).clamp(1, 128);
+        let mut connections = split.min(max_conn).clamp(1, 128);
+        // 任务优先度：高优先度按权重提升连接数（带上限），普通任务被压缩。
+        if let Some(limit) = self.priority_connection_limit(task) {
+            if task.priority() > 0 {
+                connections = limit.clamp(1, 128);
+            } else {
+                connections = connections.min(limit).clamp(1, 128);
+            }
+        }
         let min_split = get("min-split-size")
             .and_then(|v| parse_size_bytes(v))
             .unwrap_or(DEFAULT_MIN_SPLIT_SIZE)
@@ -2779,6 +2968,11 @@ impl TaskManager {
             )
             .unwrap_or(DEFAULT_HLS_CONNECTIONS)
             .clamp(1, MAX_HLS_CONNECTIONS);
+        let concurrency = match self.priority_connection_limit(task) {
+            Some(limit) if task.priority() > 0 => limit.clamp(1, MAX_HLS_CONNECTIONS),
+            Some(limit) => concurrency.min(limit.clamp(1, MAX_HLS_CONNECTIONS)),
+            None => concurrency,
+        };
         let retries = get("hls-segment-retries")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(xfer_http::DEFAULT_SEGMENT_RETRIES)
@@ -3331,6 +3525,128 @@ impl TaskManager {
             .unwrap_or(true)
     }
 
+    /// GitHub 镜像配置：显式 `use-github-mirror` 优先，未设置时由镜像列表非空推断。
+    fn github_mirror_settings(&self) -> (bool, Vec<String>) {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        let mirrors = g
+            .get("github-mirror-urls")
+            .map(|s| parse_github_mirror_hosts(s))
+            .unwrap_or_default();
+        let use_mirror = match g.get("use-github-mirror") {
+            Some(v) => option_is_enabled(Some(v)),
+            None => !mirrors.is_empty(),
+        };
+        (use_mirror, mirrors)
+    }
+
+    /// 把 URI 列表中的 GitHub 地址展开为「镜像地址 + 原始地址兜底」。
+    /// 返回 (展开结果, 是否发生了多源展开)。
+    fn expand_github_mirror_uris(&self, uris: Vec<String>) -> (Vec<String>, bool) {
+        let (use_mirror, mirrors) = self.github_mirror_settings();
+        if !use_mirror || mirrors.is_empty() {
+            return (uris, false);
+        }
+        let original_len = uris.len();
+        let mut out = Vec::new();
+        for uri in uris {
+            out.extend(expand_github_mirror_urls(&uri, true, &mirrors));
+        }
+        let expanded = out.len() > original_len;
+        (out, expanded)
+    }
+
+    /// 全局「每服务器最大连接数」（用于给镜像多源任务的并发默认值封顶）。
+    fn global_max_connection_per_server(&self) -> Option<usize> {
+        let g = self.inner.lock().unwrap().global_options.clone();
+        g.get("max-connection-per-server")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+    }
+
+    /// 任务优先度连接数覆盖：开启（默认）且存在高优先度活动下载任务时，
+    /// 高优先度任务按自身优先度权重瓜分 70% 连接预算，普通任务平分剩下
+    /// 30%；没有高优先度活动任务时返回 None（完全沿用原连接参数）。
+    fn priority_connection_limit(&self, task: &Task) -> Option<usize> {
+        let (enabled, max_concurrent, max_per_server, active_tasks) = {
+            let inner = self.inner.lock().unwrap();
+            let enabled = inner
+                .global_options
+                .get("task-priority-enabled")
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off"
+                    )
+                })
+                .unwrap_or(true);
+            let num = |k: &str, d: usize| {
+                inner
+                    .global_options
+                    .get(k)
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(d)
+            };
+            let active = inner
+                .active
+                .iter()
+                .filter_map(|gid| inner.tasks.get(gid).cloned())
+                .collect::<Vec<_>>();
+            (
+                enabled,
+                inner.max_concurrent.max(1),
+                num("max-connection-per-server", DEFAULT_SPLIT_CONNECTIONS),
+                active,
+            )
+        };
+        if !enabled {
+            return None;
+        }
+        if matches!(task.kind, TaskKind::Bt)
+            || task.bt_meta.lock().unwrap().is_some()
+            || task.bt_info_hash.lock().unwrap().is_some()
+        {
+            return None;
+        }
+        let mut items: Vec<(String, u64)> = Vec::new();
+        for t in &active_tasks {
+            if matches!(t.kind, TaskKind::Bt)
+                || t.bt_meta.lock().unwrap().is_some()
+                || t.bt_info_hash.lock().unwrap().is_some()
+            {
+                continue;
+            }
+            if t.status() != Status::Active {
+                continue;
+            }
+            items.push((t.gid.0.clone(), t.priority()));
+        }
+        if !items.iter().any(|(gid, _)| gid == &task.gid.0) {
+            items.push((task.gid.0.clone(), task.priority()));
+        }
+        let high: Vec<u64> = items
+            .iter()
+            .map(|(_, p)| *p)
+            .filter(|p| *p > 0)
+            .collect();
+        if high.is_empty() {
+            return None;
+        }
+        let normal_count = items.iter().filter(|(_, p)| *p == 0).count().max(1);
+        let total = max_concurrent.saturating_mul(max_per_server);
+        let min_conn = (max_per_server / 4).clamp(1, 4);
+        let high_share = total * 7 / 10;
+        let normal_share = total.saturating_sub(high_share);
+        let my_priority = task.priority();
+        let allocated = if my_priority > 0 {
+            let high_sum: u64 = high.iter().sum::<u64>().max(1);
+            ((high_share as u128 * my_priority as u128) / high_sum as u128) as usize
+        } else {
+            normal_share / normal_count
+        };
+        Some(allocated.clamp(min_conn, max_per_server.max(1)).max(1))
+    }
+
     /// 下载中文件后缀（全局选项 `downloading-file-suffix`；空 = 不启用）。
     fn downloading_file_suffix(&self) -> String {
         let g = self.inner.lock().unwrap().global_options.clone();
@@ -3818,6 +4134,25 @@ impl TaskManager {
                 };
                 continue;
             }
+            if k == "github-mirror-urls" {
+                // GitHub 镜像列表：数组或文本（换行/逗号/JSON），归一为 host
+                // 后按换行存盘（前端展示与启动参数读取同一份）。
+                let hosts: Vec<String> = match v {
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize_mirror_host)
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    Value::String(s) => parse_github_mirror_hosts(s),
+                    _ => {
+                        tracing::warn!(option = %k, "github-mirror-urls 必须是数组或字符串，已忽略该键");
+                        continue;
+                    }
+                };
+                inner.global_options.insert(k.clone(), hosts.join("\n"));
+                continue;
+            }
             if k == "file-categories" {
                 // 文件分类规则：前端下发 JSON 字符串（或对象），原样落盘；
                 // 非法 JSON 告警跳过，不拖垮整批 changeOptions。
@@ -3921,6 +4256,8 @@ impl TaskManager {
                     | "enable-security-scan"
                     | "security-scan-tool"
                     | "custom-security-scan-path"
+                    | "use-github-mirror"
+                    | "task-priority-enabled"
             ) {
                 // HTTP 分片参数 / BT 连接参数 / BT 做种配置 / 网络发现开关
                 // / 磁力存种子 / 磁盘缓存 / HTTP 续传与客户端配置 / HLS
@@ -3989,6 +4326,8 @@ impl TaskManager {
                     "auto-categorize-files"
                         | "set-file-mtime-on-complete"
                         | "enable-security-scan"
+                        | "use-github-mirror"
+                        | "task-priority-enabled"
                 ) && !matches!(
                     v.trim().to_ascii_lowercase().as_str(),
                     "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
@@ -4279,6 +4618,11 @@ impl TaskManager {
         m.insert(
             "bt-port-mapping".into(),
             Value::String(on_opt("bt-port-mapping", true).to_string()),
+        );
+        // 任务优先性开关（默认开启；关闭后调度与连接分配忽略任务优先度）
+        m.insert(
+            "task-priority-enabled".into(),
+            Value::String(on_opt("task-priority-enabled", true).to_string()),
         );
         // 磁盘缓存（字节；默认 0 = 关闭）与磁力存/载种子（默认关）
         m.insert(
@@ -6221,6 +6565,7 @@ impl TaskManager {
                 self.select_files(gid, &indices)?;
             }
         }
+        let mut new_priority: Option<u64> = None;
         {
             let mut t = task.options.lock().unwrap();
             for (k, v) in opts {
@@ -6235,8 +6580,20 @@ impl TaskManager {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
+                if k == "priority" {
+                    let Some(parsed) = parse_task_priority(&v) else {
+                        return Err(format!("priority 取值无效: {v}"));
+                    };
+                    t.insert(k.clone(), parsed.to_string());
+                    new_priority = Some(parsed);
+                    continue;
+                }
                 t.insert(k.clone(), v);
             }
+        }
+        if let Some(p) = new_priority {
+            task.set_priority(p);
+            self.kick();
         }
         // 单任务限速热生效：重建原子镜像并同步到活动传输路径
         task.sync_task_limits();

@@ -366,6 +366,9 @@ pub struct Task {
     /// 本次落盘时实际附加的「下载中文件后缀」（Some = 完成收尾时需剥离并改回正式名）。
     /// 记录在任务上而不是仅看全局选项：用户可能在下载途中改了后缀设置。
     pub applied_download_suffix: Mutex<Option<String>>,
+    /// 任务优先度（0 = 普通；数值越大越优先，上限 999）。由 `priority`
+    /// 任务选项解析，运行期可经 changeOption 调整；引擎调度与连接分配消费。
+    pub priority: AtomicU64,
     /// 引擎侧「下载完成后自动安全检测」状态（None = 未启用/未执行）。
     /// 结构见 `run_security_scan`：{ status, reason?, filePath, code?, error? }。
     pub security_scan: Mutex<Option<Value>>,
@@ -382,6 +385,7 @@ impl Task {
         options: HashMap<String, String>,
     ) -> Self {
         let (dl0, ul0) = limits_from_options(&options);
+        let priority = priority_from_options(&options);
         Self {
             uri_states: Mutex::new(vec![UriState::Waiting; uris.len()]),
             gid,
@@ -441,6 +445,7 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            priority: AtomicU64::new(priority),
             applied_download_suffix: Mutex::new(None),
             security_scan: Mutex::new(None),
         }
@@ -461,6 +466,7 @@ impl Task {
         let total = meta.info.content_length();
         let name = meta.info.name.clone();
         let (dl0, ul0) = limits_from_options(&options);
+        let priority = priority_from_options(&options);
         Self {
             uri_states: Mutex::new(Vec::new()),
             gid,
@@ -520,6 +526,7 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            priority: AtomicU64::new(priority),
             applied_download_suffix: Mutex::new(None),
             security_scan: Mutex::new(None),
         }
@@ -535,6 +542,7 @@ impl Task {
         options: HashMap<String, String>,
     ) -> Self {
         let (dl0, ul0) = limits_from_options(&options);
+        let priority = priority_from_options(&options);
         Self {
             uri_states: Mutex::new(Vec::new()),
             gid,
@@ -594,6 +602,7 @@ impl Task {
             live_recorded_ms: AtomicU64::new(0),
             avg_active_ms: AtomicU64::new(0),
             avg_bytes: AtomicU64::new(0),
+            priority: AtomicU64::new(priority),
             applied_download_suffix: Mutex::new(None),
             security_scan: Mutex::new(None),
         }
@@ -638,6 +647,16 @@ impl Task {
             }
             _ => {}
         }
+    }
+
+    /// 当前任务优先度（0 = 普通）。
+    pub fn priority(&self) -> u64 {
+        self.priority.load(Ordering::Relaxed)
+    }
+
+    /// 设置任务优先度（超过上限按 999 处理）。
+    pub fn set_priority(&self, priority: u64) {
+        self.priority.store(priority.min(999), Ordering::Relaxed);
     }
 
     /// 当前已用时（毫秒）：累计活跃时间 + 当前活跃期。
@@ -755,6 +774,15 @@ impl Task {
         }
         v
     }
+}
+
+/// 从任务选项解析优先度（0 = 普通；上限 999；非法值按 0）。
+fn priority_from_options(options: &HashMap<String, String>) -> u64 {
+    options
+        .get("priority")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.min(999))
+        .unwrap_or(0)
 }
 
 /// 从任务选项解析单任务限速初值（bytes/s，0 = 跟随全局）。
@@ -1174,6 +1202,7 @@ pub fn status_json(task: &Task) -> Value {
         json!(bitfield_hex(&wanted_bitfield)),
     );
     m.insert("connections".into(), json!(s.connections.to_string()));
+    m.insert("priority".into(), json!(task.priority().to_string()));
     m.insert("errorCode".into(), json!(s.error_code.to_string()));
     m.insert("errorMessage".into(), json!(s.error_message));
     m.insert("elapsedMs".into(), json!(s.elapsed_ms.to_string()));
@@ -1328,6 +1357,7 @@ pub fn status_json_native(task: &Task) -> Value {
     let mut out = json!({
         "gid": s.gid,
         "status": s.status.as_str(),
+        "priority": task.priority(),
         "totalLength": s.total_len.unwrap_or(0),
         "completedLength": s.completed,
         // 本轮已接收字节（BT 字节级上报，含未校验/重复下载的部分）：
