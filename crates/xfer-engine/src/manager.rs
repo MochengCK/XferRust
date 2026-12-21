@@ -294,7 +294,7 @@ fn strip_download_suffix_from_path(path: &Path, suffix: &str) -> Option<PathBuf>
         return None;
     }
     let name = path.file_name()?.to_string_lossy().to_string();
-    if !name.ends_with(suffix.as_str()) || name.len() <= suffix.len() {
+    if !name.ends_with(suffix) || name.len() <= suffix.len() {
         return None;
     }
     let trimmed = &name[..name.len() - suffix.len()];
