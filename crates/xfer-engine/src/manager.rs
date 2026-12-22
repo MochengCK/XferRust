@@ -1000,6 +1000,10 @@ pub struct TaskManager {
     /// 2. 重建改为后台执行时，用它在构建完成前就认领新值（见
     ///    [`Self::rebuild_http_client`]）。
     client_sig: Mutex<Option<(Option<String>, Option<String>, Option<String>)>>,
+    /// 逐任务 HTTP 客户端缓存：key = 任务级 `(user-agent, all-proxy, no-proxy)`
+    /// 签名。任务级 `all-proxy` / `allProxy` 覆盖全局代理时使用；未设置任务级
+    /// 代理的任务直接复用 `client`，不会在这里留下缓存项。
+    task_clients: Mutex<HashMap<String, reqwest::Client>>,
     /// 客户端**重建进行中**的标志（`true` = 后台正在构建）。
     ///
     /// 任务驱动开跑前会等它就绪：引擎启动时由 CLI 注入 `all-proxy` /
@@ -1071,6 +1075,7 @@ impl TaskManager {
             events: tx,
             client: std::sync::RwLock::new(xfer_http::build_client()),
             client_sig: Mutex::new(None),
+            task_clients: Mutex::new(HashMap::new()),
             client_busy: tokio::sync::watch::channel(false).0,
             session_hash: std::sync::atomic::AtomicU64::new(0),
             session_save_lock: Mutex::new(()),
@@ -1173,6 +1178,78 @@ impl TaskManager {
                 break;
             }
         }
+    }
+
+    /// 任务级 HTTP 客户端：任务级 `all-proxy` / `allProxy`（以及可选
+    /// `no-proxy`、`user-agent`）覆盖全局配置。
+    ///
+    /// 全局配置只在 `rebuild_http_client` 里重建共享 `client`；reqwest 的代理
+    /// 只能挂在客户端实例上，无法按请求切换，因此带任务级代理的任务需要单独
+    /// 建客户端并按其签名缓存。没有任务级代理时直接复用全局 `client`。
+    ///
+    /// 构建客户端会读取系统根证书（macOS 钥匙串，可能耗时数百毫秒到数秒），
+    /// 放到阻塞线程池执行，避免占住 tokio worker。
+    async fn task_http_client(&self, task: &Task) -> reqwest::Client {
+        let (proxy, no_proxy, ua_override) = {
+            let t = task.options.lock().unwrap();
+            let proxy = t
+                .get("all-proxy")
+                .or_else(|| t.get("allProxy"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let no_proxy = t
+                .get("no-proxy")
+                .or_else(|| t.get("noProxy"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let ua = t
+                .get("user-agent")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (proxy, no_proxy, ua)
+        };
+        let Some(proxy) = proxy else {
+            return self.client.read().unwrap().clone();
+        };
+        let (global_ua, global_no_proxy) = {
+            let g = self.inner.lock().unwrap().global_options.clone();
+            (g.get("user-agent").cloned(), g.get("no-proxy").cloned())
+        };
+        let ua = ua_override.or(global_ua);
+        let no_proxy = no_proxy.or(global_no_proxy);
+        let key = format!(
+            "{}\n{}\n{}",
+            proxy,
+            no_proxy.as_deref().unwrap_or(""),
+            ua.as_deref().unwrap_or("")
+        );
+        if let Some(client) = self.task_clients.lock().unwrap().get(&key).cloned() {
+            return client;
+        }
+        let ua_for_build = ua.clone();
+        let proxy_for_build = proxy.clone();
+        let no_proxy_for_build = no_proxy.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            xfer_http::build_client_with(
+                ua_for_build.as_deref(),
+                Some(proxy_for_build.as_str()),
+                no_proxy_for_build.as_deref(),
+            )
+        })
+        .await;
+        let client = match built {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(error = %err, "构建任务级代理 HTTP 客户端失败，回退全局客户端");
+                return self.client.read().unwrap().clone();
+            }
+        };
+        self.task_clients
+            .lock()
+            .unwrap()
+            .insert(key, client.clone());
+        tracing::info!(proxy = %proxy, "已按任务级 all-proxy 构建 HTTP 客户端");
+        client
     }
 
     /// 启动调度器循环（须在 tokio runtime 内调用，幂等性由调用方保证）。
@@ -7430,9 +7507,8 @@ async fn drive_download(
         let mut attempt = 1u32;
         loop {
             let progress_before = task.completed_live();
-            // 克隆客户端：避免 RwLock 读锁跨 await 持有（guard 非 Send，
-            // 会导致 run_task 的 future 无法在线程间转移）
-            let http_client = mgr.client.read().unwrap().clone();
+            // 任务级 all-proxy 覆盖全局；未设置时复用全局 client
+            let http_client = mgr.task_http_client(task).await;
             match try_uri(mgr, &http_client, task, uri, idx, cancel).await {
                 Ok(()) => return Ok(()),
                 Err(f) if f.is_cancelled() => return Err(f),
@@ -7844,14 +7920,15 @@ async fn drive_playlist(
 ) -> Result<(), TaskFailure> {
     // 同上：HLS 是最容易撞上重建窗口的（清单只有一个，且会话恢复时会立刻重下）
     mgr.wait_client_ready().await;
+    let task_client = mgr.task_http_client(task).await;
     let uris_snapshot = task.uris.lock().unwrap().clone();
     let mut last_err: Option<TaskFailure> = None;
     for (idx, uri) in uris_snapshot.iter().enumerate() {
         let mut attempt = 1u32;
         loop {
             let headers = mgr.task_headers(task);
-            // 克隆客户端：避免 RwLock 读锁跨 await 持有（guard 非 Send）
-            let client = mgr.client.read().unwrap().clone();
+            // 任务级 all-proxy 覆盖全局；未设置时复用全局 client
+            let client = task_client.clone();
             // allow_http_fallback=false：地址扩展名已声明自己是清单，
             // 内容却不是——报错比悄悄存下一个错误页更诚实
             match mgr
@@ -7878,8 +7955,7 @@ async fn drive_playlist(
                         gid = %task.gid, uri = idx,
                         "地址像清单但内容不是，回退按普通文件下载"
                     );
-                    let client = mgr.client.read().unwrap().clone();
-                    return try_uri(mgr, &client, task, uri, idx, cancel).await;
+                    return try_uri(mgr, &task_client, task, uri, idx, cancel).await;
                 }
                 Err(f) => {
                     if is_transient_playlist_failure(&f) && attempt < PLAYLIST_TRANSIENT_ATTEMPTS {
