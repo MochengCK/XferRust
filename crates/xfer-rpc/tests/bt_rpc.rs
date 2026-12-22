@@ -240,14 +240,14 @@ async fn native_task_add_torrent_and_get_peers() {
     let out = std::fs::read(dir.join("rpc-bt.bin")).unwrap();
     assert_eq!(out, data);
 
-    // getPeers
+    // getPeers：已完成任务的节点已断开，应返回空数组
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"task.getPeers","params":{{"gid":"{gid}"}}}}"#
     );
     let resp = router.handle(&body).response.unwrap();
     assert!(
-        !resp["result"].as_array().unwrap().is_empty(),
-        "getPeers 应为空数组以外: {resp}"
+        resp["result"].as_array().unwrap().is_empty(),
+        "已完成任务的 getPeers 应为空数组: {resp}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -284,11 +284,11 @@ async fn compat_add_torrent_and_get_peers() {
     let out = std::fs::read(dir.join("rpc-bt.bin")).unwrap();
     assert_eq!(out, data);
 
-    // aria2.getPeers(gid)
+    // aria2.getPeers(gid)：已完成任务的节点已断开，应返回空数组
     let body =
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"aria2.getPeers","params":["{gid}"]}}"#);
     let resp = router.handle(&body).response.unwrap();
-    assert!(!resp["result"].as_array().unwrap().is_empty(), "{resp}");
+    assert!(resp["result"].as_array().unwrap().is_empty(), "已完成任务的 getPeers 应为空数组: {resp}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
