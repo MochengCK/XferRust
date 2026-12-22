@@ -251,9 +251,9 @@ async fn add_torrent_downloads_and_completes() {
     assert_eq!(r["status"], "ok", "单文件种子校验结果: {r}");
     assert!(r["missing"].as_array().unwrap().is_empty());
 
-    // getPeers 应有记录
+    // 已完成任务的节点连接已全部断开，getPeers 应返回空列表
     let peers = mgr.get_peers(&gid).unwrap();
-    assert!(!peers.as_array().unwrap().is_empty());
+    assert!(peers.as_array().unwrap().is_empty(), "已完成任务的节点应为空: {peers}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
