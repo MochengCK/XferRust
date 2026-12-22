@@ -4950,6 +4950,14 @@ impl TaskManager {
         if task.bt_meta.lock().unwrap().is_none() && task.bt_info_hash.lock().unwrap().is_none() {
             return Err("非 BT 任务，无 peer 信息".into());
         }
+        // 任务已结束（完成/失败/移除）：节点连接已断开，不再返回上一轮
+        // 快照与全局封禁名单，详情页节点列表应为空。
+        if matches!(
+            task.status(),
+            Status::Complete | Status::Error | Status::Removed
+        ) {
+            return Ok(Value::Array(vec![]));
+        }
         let peers = task.bt_peers.lock().unwrap();
         let arr: Vec<Value> = peers
             .iter()
@@ -5954,6 +5962,14 @@ impl TaskManager {
         let task = self.task_of(gid)?;
         if task.bt_meta.lock().unwrap().is_none() && task.bt_info_hash.lock().unwrap().is_none() {
             return Err("非 BT 任务，无 tracker 信息".into());
+        }
+        // 任务已结束（完成/失败/移除）：不再返回 tracker 列表（含全局
+        // tracker），详情页追踪器列表应为空。
+        if matches!(
+            task.status(),
+            Status::Complete | Status::Error | Status::Removed
+        ) {
+            return Ok(Value::Array(vec![]));
         }
         // 合并：torrent 自带 tracker + 运行时添加的 + 全局 tracker（去重）
         let mut seen = std::collections::HashSet::new();
