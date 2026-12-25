@@ -131,6 +131,17 @@ TUI 由默认的 `tui` feature 提供。只构建引擎（体积更小、不依�
 cargo build --release --no-default-features --bin xferrust
 ```
 
+发布配置已开启 `lto = "fat"`、`codegen-units = 1`、`strip = true`、`opt-level = 3`；
+依赖特性按“只留引擎真正用到的”声明，以压低二进制体积：
+
+- `tokio` 不再用 `full`，只开启 `rt-multi-thread/net/io-util/io-std/macros/sync/time/signal`；
+- `tracing-subscriber` 不带 `env-filter`（省掉 matchers / regex-automata / regex-syntax 等正则引擎），
+  日志级别改为纯级别过滤：`RUST_LOG` 与 `--log-level` 都只认单个级别词
+  （`error/warn/notice/info/debug/trace/off`），不再支持旧 `EnvFilter` 的
+  `target=level` 按目标过滤写法；
+- `reqwest` 只保留 `rustls-tls-native-roots`（系统证书库），不再打包 `webpki-roots`
+  的内置根证书；极少数没有系统根证书的 Linux 环境需自行安装 `ca-certificates`。
+
 查看版本：`xfer --version`
 
 ## 快速开始

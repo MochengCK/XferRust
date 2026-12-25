@@ -12,6 +12,8 @@ use std::time::Duration;
 use xfer_engine::EngineConfig;
 use xfer_types::{ENGINE_NAME, ENGINE_VERSION};
 
+mod loglevel;
+
 #[tokio::main]
 async fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -528,19 +530,17 @@ fn reply_error(id: &serde_json::Value, message: &str) {
 }
 
 /// 日志初始化：--log 指定文件则写文件（按日轮转 + 大小上限），否则输出到标准输出；
-/// 级别取自 --log-level（应用端映射：error/warn/notice/info/debug），
-/// 环境变量 RUST_LOG 优先。
+/// 级别取自 RUST_LOG（纯级别，优先）或 --log-level（应用端映射：
+/// error/warn/notice/info/debug）。
+///
+/// 注：已移除 tracing-subscriber 的 env-filter 特性（省掉整套正则引擎），
+/// 因此不再支持 `xfer_bt=debug,xferrust=info` 这类按目标过滤的写法。
 fn init_tracing(cfg: &EngineConfig) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        let level = cfg
-            .log_level
-            .as_deref()
-            .map(map_log_level)
-            .unwrap_or("info");
-        tracing_subscriber::EnvFilter::new(level)
-    });
+    let level = loglevel::from_env()
+        .or_else(|| cfg.log_level.as_deref().and_then(loglevel::parse))
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
     let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_max_level(level)
         .with_line_number(true);
     match &cfg.log_file {
         Some(path) => {
@@ -563,17 +563,6 @@ fn init_tracing(cfg: &EngineConfig) {
 const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024;
 /// 保留的轮转日志文件数。
 const MAX_LOG_FILES: usize = 5;
-
-/// 应用端日志级别 → tracing 级别。
-fn map_log_level(level: &str) -> &'static str {
-    match level.to_ascii_lowercase().as_str() {
-        "error" => "error",
-        "warn" => "warn",
-        "notice" | "info" => "info",
-        "debug" | "trace" => "debug",
-        _ => "info",
-    }
-}
 
 /// 安装 panic hook：在 panic 时尝试保存会话并输出到日志文件。
 fn install_panic_hook() {

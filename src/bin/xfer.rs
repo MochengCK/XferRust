@@ -9,6 +9,9 @@
 //! - `xfer add/tell/list/pause/resume/remove/stat`  通过原生 WS RPC
 //!   操作运行中的守护进程（--connect 指定地址，--token 指定密钥）。
 
+#[path = "../loglevel.rs"]
+mod loglevel;
+
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -1175,11 +1178,9 @@ fn cmd_tui(args: &[String]) -> i32 {
     // 初始化日志（TUI 模式写入文件，避免日志输出混入终端渲染区域）
     let log_path = std::env::temp_dir().join("xfer-tui.log");
     let log_writer = LogWriter::new(&log_path);
+    let level = loglevel::from_env().unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_max_level(level)
         .with_writer(log_writer)
         .try_init();
 

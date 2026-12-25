@@ -166,6 +166,19 @@ binary, no terminal dependency — used for embedding and for Android):
 cargo build --release --no-default-features --bin xferrust
 ```
 
+The release profile enables `lto = "fat"`, `codegen-units = 1`, `strip = true`, and
+`opt-level = 3`. Dependency features are declared with only what the engine actually uses
+to keep the binary small:
+
+- `tokio` no longer uses `full`; only `rt-multi-thread/net/io-util/io-std/macros/sync/time/signal`
+  are enabled;
+- `tracing-subscriber` drops `env-filter` (keeping out matchers / regex-automata / regex-syntax),
+  so log filtering is level-only: `RUST_LOG` and `--log-level` accept a single level word
+  (`error/warn/notice/info/debug/trace/off`) and no longer support the old `EnvFilter`
+  `target=level` directives;
+- `reqwest` keeps only `rustls-tls-native-roots` (system trust store) instead of also bundling
+  `webpki-roots`; the rare Linux systems without system roots need `ca-certificates` installed.
+
 Check the version: `xfer --version`
 
 ## Quick Start

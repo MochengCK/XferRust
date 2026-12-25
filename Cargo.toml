@@ -11,13 +11,19 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+# 只开启实际用到的特性（不再用 "full"）：fs/process/parking_lot 整个引擎都没用到，
+# 关掉后这些模块不会进入二进制（process 只在 BT 的集成测试里用，见该 crate 的 dev-dependencies）。
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "macros", "sync", "time", "signal"] }
 axum = { version = "0.8", features = ["ws"] }
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 不带 env-filter：它会把 matchers/regex-automata/regex-syntax 整套正则引擎拖进二进制。
+# 日志级别改为纯级别过滤（RUST_LOG 与 --log-level 都只认 error/warn/info/debug/trace/off）。
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "stream"] }
+# 只保留系统证书库（Windows/macOS/Android 都有）：不再打包 webpki-roots 的内置根证书，
+# 省掉一份几百 KB 的证书数据；代价是极少数没有系统根证书的 Linux 环境需自行装 ca-certificates。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 # asm：x86/x86_64 上用 SHA-NI 硬件指令（带运行时检测），
 # 大文件校验/做种哈希显著加速；其他架构自动回退纯软件实现

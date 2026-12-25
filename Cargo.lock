@@ -57,15 +57,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aho-corasick"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1218,7 +1209,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1533,15 +1523,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
-name = "matchers"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
-dependencies = [
- "regex-automata",
-]
-
-[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1660,15 +1641,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
-]
-
-[[package]]
-name = "nu-ansi-term"
-version = "0.50.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2176,17 +2148,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex-automata"
-version = "0.4.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-syntax",
-]
-
-[[package]]
 name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2231,7 +2192,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3064,7 +3024,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3207,18 +3166,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
- "valuable",
-]
-
-[[package]]
-name = "tracing-log"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
-dependencies = [
- "log",
- "once_cell",
- "tracing-core",
 ]
 
 [[package]]
@@ -3227,16 +3174,9 @@ version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
- "matchers",
- "nu-ansi-term",
- "once_cell",
- "regex-automata",
  "sharded-slab",
- "smallvec",
  "thread_local",
- "tracing",
  "tracing-core",
- "tracing-log",
 ]
 
 [[package]]
@@ -3358,12 +3298,6 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
-
-[[package]]
-name = "valuable"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "version_check"
@@ -3491,15 +3425,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -3742,7 +3667,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xfer-bencode"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "hex",
  "proptest",
@@ -3753,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-bt"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "futures-util",
@@ -3779,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-crypto"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
@@ -3790,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-dht"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
@@ -3807,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-discovery"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -3826,7 +3751,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-engine"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "base64",
@@ -3854,11 +3779,11 @@ dependencies = [
 
 [[package]]
 name = "xfer-geo"
-version = "0.5.6"
+version = "0.5.7"
 
 [[package]]
 name = "xfer-http"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "aes 0.8.4",
  "axum",
@@ -3882,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-mcp"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "base64",
@@ -3898,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-rpc"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "base64",
@@ -3922,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-sftp"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "hex",
@@ -3943,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-storage"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "hex",
  "libc",
@@ -3957,7 +3882,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-transport"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "getrandom 0.3.4",
  "tokio",
@@ -3966,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "xfer-types"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "encoding_rs",
  "getrandom 0.3.4",
@@ -3976,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "xferrust"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "base64",
  "crossterm",

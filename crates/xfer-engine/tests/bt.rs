@@ -26,7 +26,7 @@ fn init_tracing() {
     // 测试不联网拉反吸血订阅：否则每次启动引擎都会顺带下载几十 MB 列表
     std::env::set_var("XFER_ANTILEECH_OFFLINE", "1");
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("xfer_bt=debug,xfer_engine=info,warn")
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
         .with_test_writer()
         .try_init();
 }
