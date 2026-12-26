@@ -597,6 +597,24 @@ pub trait TransferSink: Send {
 ///
 /// `limiter`：全局限速器（None / rate 0 = 不限），每块落盘前消费令牌。
 ///
+/// 任务结束时把 glibc 空闲堆页归还给系统（仅 Linux/glibc）。
+///
+/// glibc 的 arena 在高速下载结束后会保留几十 MB 已释放的堆内存（RSS 不回落），
+/// 对常驻的下载引擎来说这部分是完全闲置的。`malloc_trim(0)` 只归还空闲页，
+/// 不改变任何在途数据与行为；其他平台上是空操作。
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn trim_heap() {}
+
 /// 取消令牌触发时返回 [`HttpError::Cancelled`]（已写入部分由调用方保留）。
 pub async fn download(
     client: &reqwest::Client,
@@ -800,6 +818,7 @@ pub async fn download_with(
     }
 
     sink.finish().map_err(|e| HttpError::Io(e.to_string()))?;
+    trim_heap();
     Ok(TransferDone {
         transferred,
         total_len,

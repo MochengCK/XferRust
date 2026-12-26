@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::adaptive::{AdaptiveConfig, AdaptiveScheduler, ConnPerf, ScheduleAction};
@@ -124,6 +124,20 @@ const CTRL_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// 256 槽位提供数 MB 写后置缓冲，平滑磁盘写入抖动，
 /// 避免瞬时写慢立即反压网络协程。
 const CHANNEL_CAP: usize = 256;
+/// 写后置缓冲的字节预算（KiB，按 1 KiB 一个许可计量）。
+///
+/// 通道容量按消息条数算，但单条 `Bytes` 可达数百 KB：高速多连接下载时
+/// 256 条消息曾堆到 100–150 MB。用字节预算把"排队中 + 写线程握持"的
+/// 待写数据压到低位（低内存下载不会触发等待，吞吐不变）。
+///
+/// Windows 上 NTFS / 系统缓存会在持续高速写入时节流写线程，需要更深
+/// 队列吸收抖动才能维持满速（实测 8 MiB 时本机高速回环吞吐明显下降，
+/// 64 MiB 与旧实现持平、峰值内存仍降约两成）；其他平台 8 MiB 即可满速。
+#[cfg(windows)]
+const WRITE_BUFFER_BUDGET_KB: usize = 64 * 1024;
+#[cfg(not(windows))]
+const WRITE_BUFFER_BUDGET_KB: usize = 8 * 1024;
+const WRITE_BUFFER_PERMIT_UNIT: usize = 1024;
 /// 自适应指标上报窗口：字节数或时间先到者触发。
 /// 字节阈值取 2MB：极快连接上避免把上报通道打满数千条小消息
 /// （评估周期 1s，500ms 时间上限已保证慢连接每窗口至少 2 次上报）。
@@ -498,6 +512,8 @@ pub async fn download_split(
     let done_notify = Arc::new(Notify::new());
     let fatal_slot: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel::<ToWriter>(CHANNEL_CAP);
+    // 写后置缓冲的字节预算：所有工作协程共享（单位 KiB，按许可数计）。
+    let write_budget = Arc::new(Semaphore::new(WRITE_BUFFER_BUDGET_KB));
     // "停工"令牌：任务收尾时中止所有工作协程。
     let stop = CancellationToken::new();
     // 停工守卫：future 未走到正常收尾就被丢弃时（运行时关停中止任务、
@@ -618,6 +634,7 @@ pub async fn download_split(
             url: Arc::clone(&url_arc),
             host: Arc::clone(&host),
             tx: tx.clone(),
+            write_budget: Arc::clone(&write_budget),
             stats: stats.clone(),
             stop: stop.clone(),
             perf_tx: adaptive_tx.clone(),
@@ -680,6 +697,8 @@ pub async fn download_split(
     // Windows 上句柄未关闭时删除/移动文件会撞共享冲突，
     // 引擎侧的删文件/迁移等收尾必须在句柄释放后进行。
     let _ = writer_task.await;
+    // 队列 / 写线程的缓冲此时已全部释放：把 glibc 留着的空闲堆页还给系统。
+    crate::trim_heap();
 
     if cancelled {
         return Err(HttpError::Cancelled);
@@ -701,6 +720,8 @@ enum ToWriter {
         seg: usize,
         offset: u64,
         data: Bytes,
+        /// 写缓冲预算许可：随消息一起持有，落盘后随本枚举值释放。
+        _permit: OwnedSemaphorePermit,
     },
     /// 交还当前段并领取新任务；`failures` 为该协程累计失败次数，
     /// 写线程据此决定让其退休（还有其他协程存活时）。
@@ -1661,7 +1682,7 @@ fn writer_loop(mut w: Writer, mut rx: mpsc::Receiver<ToWriter>) {
     w.alive = w.spawn_count();
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
-            ToWriter::Write { seg, offset, data } => w.on_write(seg, offset, &data),
+            ToWriter::Write { seg, offset, data, .. } => w.on_write(seg, offset, &data),
             ToWriter::Next {
                 release,
                 failures,
@@ -1702,6 +1723,8 @@ struct WorkerCtx {
     client: reqwest::Client,
     url: Arc<str>,
     tx: mpsc::Sender<ToWriter>,
+    /// 写后置缓冲的字节预算（共享信号量，见 WRITE_BUFFER_BUDGET_KB）。
+    write_budget: Arc<Semaphore>,
     stats: Arc<SplitStats>,
     stop: CancellationToken,
     /// 自适应性能上报通道（None = 自适应未启用）。
@@ -2032,14 +2055,35 @@ async fn run_segment(
         if let Some(l) = &ctx.limiter {
             l.acquire(cap).await;
         }
-        ctx.tx
-            .send(ToWriter::Write {
-                seg,
-                offset: pos,
-                data: take,
-            })
-            .await
-            .map_err(|_| HttpError::Io("写线程已退出".into()))?;
+        // 入队写线程前先按字节申请预算（单片不超过预算）：
+        // 写线程落盘后才归还许可，超预算时在这里等（TCP 背压，不丢吞吐）。
+        let max_slice = WRITE_BUFFER_BUDGET_KB * WRITE_BUFFER_PERMIT_UNIT;
+        let mut off = 0usize;
+        while off < cap {
+            let n = (cap - off).min(max_slice);
+            let permits = n.div_ceil(WRITE_BUFFER_PERMIT_UNIT).max(1) as u32;
+            let permit = ctx
+                .write_budget
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .map_err(|_| HttpError::Io("写缓冲许可已关闭".into()))?;
+            let piece = if off == 0 && n == take.len() {
+                take.clone()
+            } else {
+                take.slice(off..off + n)
+            };
+            ctx.tx
+                .send(ToWriter::Write {
+                    seg,
+                    offset: pos + off as u64,
+                    data: piece,
+                    _permit: permit,
+                })
+                .await
+                .map_err(|_| HttpError::Io("写线程已退出".into()))?;
+            off += n;
+        }
         sent += cap as u64;
         bytes_this_seg += cap as u64;
         bytes_since_report += cap as u64;
