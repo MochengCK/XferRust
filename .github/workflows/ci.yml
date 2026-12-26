@@ -71,9 +71,12 @@ jobs:
           - os: ubuntu-latest
             artifact: linux-arm64
             targets: "aarch64-unknown-linux-musl"
-          - os: windows-latest
+          # windows-x86_64 在 ubuntu runner 上用 cargo-zigbuild 交叉编译到
+          # MinGW(GNU)：同一份源码的 xferrust.exe 比 MSVC 产物小约 2.7 MB；
+          # 运行行为由下方 windows-latest 黑盒测试 job 下载后实际运行验证。
+          - os: ubuntu-latest
             artifact: windows-x86_64
-            targets: ""
+            targets: "x86_64-pc-windows-gnu"
           - os: macos-latest
             artifact: darwin-universal
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
@@ -87,17 +90,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build + smoke test (Linux x86_64 / Windows)
-        if: matrix.os != 'macos-latest' && matrix.artifact != 'linux-arm64'
+      - name: Build + smoke test (Linux x86_64)
+        if: matrix.artifact == 'linux-x86_64'
         shell: bash
         run: |
-          EXT=; [ "$RUNNER_OS" = "Windows" ] && EXT=.exe
           cargo build --release --bin xfer --bin xferrust
           mkdir -p dist
-          cp "target/release/xfer$EXT" "dist/xfer$EXT"
-          cp "target/release/xferrust$EXT" "dist/xferrust$EXT"
-          "dist/xfer$EXT" --version
-          "dist/xferrust$EXT" --version
+          cp target/release/xfer dist/xfer
+          cp target/release/xferrust dist/xferrust
+          dist/xfer --version
+          dist/xferrust --version
 
       - name: "Cross build linux-arm64 (musl 静态，无法在 x64 runner 冒烟运行)"
         if: matrix.artifact == 'linux-arm64'
@@ -115,6 +117,21 @@ jobs:
           cp target/aarch64-unknown-linux-musl/release/xfer dist/xfer
           cp target/aarch64-unknown-linux-musl/release/xferrust dist/xferrust
           file dist/xfer dist/xferrust
+
+      - name: "Cross build windows-x86_64 (MinGW/GNU via cargo zigbuild，产物更小)"
+        if: matrix.artifact == 'windows-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VENV="$RUNNER_TEMP/zigbuild-venv"
+          python3 -m venv "$VENV"
+          "$VENV/bin/pip" install --quiet cargo-zigbuild
+          export PATH="$VENV/bin:$PATH"
+          cargo zigbuild --release --bin xfer --bin xferrust --target x86_64-pc-windows-gnu
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/xfer.exe dist/xfer.exe
+          cp target/x86_64-pc-windows-gnu/release/xferrust.exe dist/xferrust.exe
+          file dist/xfer.exe dist/xferrust.exe
 
       - name: "Build (macOS: TUI universal 合并，引擎内核分架构)"
         if: matrix.os == 'macos-latest'
@@ -138,7 +155,10 @@ jobs:
       - name: Package artifacts (TUI 与引擎内核分开打包；macOS 引擎内核分架构)
         shell: bash
         run: |
-          EXT=; [ "$RUNNER_OS" = "Windows" ] && EXT=.exe
+          EXT=""
+          case "${{ matrix.artifact }}" in
+            windows-*) EXT=".exe" ;;
+          esac
           # TUI 版：仅 xfer，命名明确标注 -tui
           mkdir -p pkg-xfer
           cp "dist/xfer$EXT" "pkg-xfer/xfer$EXT"
