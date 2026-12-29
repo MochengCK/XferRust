@@ -279,6 +279,8 @@ pub struct Task {
     /// 与 `bt_bitfield` 不同：它只表示"开始时已经验证过的数据"，
     /// 用于在文件表里展示"已验证大小"；普通新任务为空。
     pub bt_verified_bitfield: Mutex<Vec<u8>>,
+    /// 添加任务前预览校验得到的片位图（首次启动引擎时消费，用于跳过重复校验）。
+    pub bt_preverified_bitfield: Mutex<Option<Vec<u8>>>,
     /// 是否正在做已有数据 SHA-1 校验（此时还未联网下载）。
     pub bt_verifying: AtomicBool,
     /// 已有数据校验的进度：已处理 / 已验证 / 应处理字节（1Hz 同步）。
@@ -401,6 +403,7 @@ impl Task {
             bt_peers: Mutex::new(Vec::new()),
             bt_bitfield: Mutex::new(Vec::new()),
             bt_verified_bitfield: Mutex::new(Vec::new()),
+            bt_preverified_bitfield: Mutex::new(None),
             bt_verifying: AtomicBool::new(false),
             bt_verify_checked: AtomicU64::new(0),
             bt_verify_verified: AtomicU64::new(0),
@@ -482,6 +485,7 @@ impl Task {
             bt_peers: Mutex::new(Vec::new()),
             bt_bitfield: Mutex::new(Vec::new()),
             bt_verified_bitfield: Mutex::new(Vec::new()),
+            bt_preverified_bitfield: Mutex::new(None),
             bt_verifying: AtomicBool::new(false),
             bt_verify_checked: AtomicU64::new(0),
             bt_verify_verified: AtomicU64::new(0),
@@ -558,6 +562,7 @@ impl Task {
             bt_peers: Mutex::new(Vec::new()),
             bt_bitfield: Mutex::new(Vec::new()),
             bt_verified_bitfield: Mutex::new(Vec::new()),
+            bt_preverified_bitfield: Mutex::new(None),
             bt_verifying: AtomicBool::new(false),
             bt_verify_checked: AtomicU64::new(0),
             bt_verify_verified: AtomicU64::new(0),

@@ -942,8 +942,15 @@ impl Drop for ClientBuildGuard {
 enum PreviewJobState {
     /// 校验进行中：轮询时读取其中的实时进度。
     Running(Arc<xfer_bt::VerifyProgress>),
-    Done(Value),
+    Done(PreviewDone),
     Failed(String),
+}
+
+/// 已完成的预览结果：前端展示 JSON + 可直接复用的已验证片位图。
+#[derive(Clone)]
+struct PreviewDone {
+    json: Value,
+    verified_bitfield: Vec<u8>,
 }
 
 struct PreviewJob {
@@ -2367,8 +2374,25 @@ impl TaskManager {
         let meta = parse_torrent(&bytes).map_err(|e| format!("torrent 解析失败: {e}"))?;
         let opts = options.as_object().cloned().unwrap_or_default();
         let dir = match opts.get("dir").and_then(Value::as_str) {
-            Some(d) => normalize_dir(d),
-            None => self.inner.lock().unwrap().download_dir.clone(),
+            Some(d) if !d.trim().is_empty() => normalize_dir(d),
+            _ => self.inner.lock().unwrap().download_dir.clone(),
+        };
+        // 新建任务弹窗刚做完的已有数据校验：消费缓存里的片位图，交给引擎
+        // 首次启动直接继承，避免添加后再整盘 SHA-1 校验一遍。
+        let preview_key = format!("{}|{}", dir.display(), hex::encode(meta.info_hash));
+        let preverified_bitfield = {
+            let mut jobs = self.preview_jobs.lock().unwrap();
+            let bitfield = match jobs.get(&preview_key) {
+                Some(job) if job.updated.elapsed() < Duration::from_secs(300) => match &job.state {
+                    PreviewJobState::Done(done) => Some(done.verified_bitfield.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if bitfield.is_some() {
+                jobs.remove(&preview_key);
+            }
+            bitfield
         };
         let gid = Gid::generate();
         let task = Arc::new(Task::new_torrent(
@@ -2377,6 +2401,9 @@ impl TaskManager {
             Arc::new(meta),
             collect_task_options(&opts),
         ));
+        if let Some(bitfield) = preverified_bitfield {
+            *task.bt_preverified_bitfield.lock().unwrap() = Some(bitfield);
+        }
         // 种子文件流程：元数据随添加即刻可得，置位后由 1Hz ticker
         // 自动暂停等 UI 勾选要下载的文件（与磁力流程同一状态机）。
         if opts
@@ -4851,7 +4878,7 @@ impl TaskManager {
                     PreviewJobState::Running(progress) => {
                         preview_verifying_json(&meta, progress.snapshot())
                     }
-                    PreviewJobState::Done(v) => v.clone(),
+                    PreviewJobState::Done(done) => done.json.clone(),
                     PreviewJobState::Failed(e) => {
                         json!({"state": "error", "hasMetadata": true, "error": e})
                     }
@@ -4880,7 +4907,11 @@ impl TaskManager {
             .await;
             let state = match check {
                 Ok(preview) => {
-                    PreviewJobState::Done(preview_done_json(&result_meta, Some(&preview)))
+                    let json = preview_done_json(&result_meta, Some(&preview));
+                    PreviewJobState::Done(PreviewDone {
+                        json,
+                        verified_bitfield: preview.verified_bitfield,
+                    })
                 }
                 Err(e) => PreviewJobState::Failed(format!("已有数据校验失败: {e}")),
             };
@@ -7197,7 +7228,12 @@ async fn drive_bt_download(
         load_saved_metadata,
     };
     let engine = match (&meta, magnet_ih) {
-        (Some(m), _) => TorrentEngine::new((**m).clone(), cfg).map_err(TaskFailure::Bt)?,
+        (Some(m), _) => {
+            // 首次启动引擎时消费预览校验位图；重启/恢复时控制文件已接管。
+            let preverified_bitfield = task.bt_preverified_bitfield.lock().unwrap().take();
+            TorrentEngine::new_with_preverified((**m).clone(), cfg, preverified_bitfield)
+                .map_err(TaskFailure::Bt)?
+        }
         (None, Some(ih)) => TorrentEngine::new_magnet(ih, cfg).map_err(TaskFailure::Bt)?,
         _ => return Err(TaskFailure::Bt("BT 任务缺少元信息或磁力 info_hash".into())),
     };
@@ -9400,6 +9436,22 @@ mod tests {
         assert_eq!(done["verifiedLength"], 2);
         assert_eq!(done["hasExistingData"], true);
         assert_eq!(done["files"][0]["verifiedLength"], 2);
+
+        // 预览完成后添加任务：片位图被消费并挂到任务上，引擎首次启动直接复用。
+        let gid = mgr
+            .add_torrent(&tb64, &serde_json::json!({"dir": dir.clone()}), None)
+            .unwrap();
+        let task = mgr.task_of(&gid).unwrap();
+        assert_eq!(
+            task.bt_preverified_bitfield.lock().unwrap().as_deref(),
+            Some(&[0b1000_0000u8][..])
+        );
+        // 同一次预览结果只能消费一次：再次添加应回到正常校验流程。
+        let gid2 = mgr
+            .add_torrent(&tb64, &serde_json::json!({"dir": dir.clone()}), None)
+            .unwrap();
+        let task2 = mgr.task_of(&gid2).unwrap();
+        assert!(task2.bt_preverified_bitfield.lock().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1400,6 +1400,15 @@ struct DynamicAnnounces {
 impl TorrentEngine {
     /// 创建引擎：解析布局、打开存储、续传标记。
     pub fn new(meta: TorrentMeta, config: TorrentConfig) -> Result<Arc<Self>, String> {
+        Self::new_with_preverified(meta, config, None)
+    }
+
+    /// 创建引擎，并复用添加前预览校验得到的片位图（跳过再次整盘 SHA-1）。
+    pub fn new_with_preverified(
+        meta: TorrentMeta,
+        config: TorrentConfig,
+        preverified_bitfield: Option<Vec<u8>>,
+    ) -> Result<Arc<Self>, String> {
         let files: Vec<(Vec<String>, u64)> = meta
             .info
             .files
@@ -1444,6 +1453,17 @@ impl TorrentEngine {
             &meta.info.name,
             &mut store,
         );
+        // 添加前的预览已经逐片校验过同一目录的数据：直接继承校验位图，
+        // 不再在 run() 里重复整盘 SHA-1。长度不符视为失效（防御坏缓存）。
+        let preverified = if restored {
+            None
+        } else {
+            let expected_len = store.piece_count().div_ceil(8) as usize;
+            preverified_bitfield.filter(|bf| bf.len() == expected_len)
+        };
+        if let Some(bf) = &preverified {
+            store.set_bitfield(bf);
+        }
         // 续传恢复之后再预分配：让"磁盘空间不足"在联网前暴露，同时不破坏
         // restore_resume 依据真实文件长度剔除失效片的判断。
         store
@@ -1454,6 +1474,8 @@ impl TorrentEngine {
         // 校验，能继承多少继承多少（不再按文件长度盲标全部完成）。
         let (verified_bitfield, verify_existing) = if restored {
             (store.bitfield(), false)
+        } else if let Some(bf) = preverified {
+            (bf, false)
         } else {
             (Vec::new(), existing_before)
         };
@@ -7271,6 +7293,8 @@ pub struct ExistingDataPreview {
     pub file_verified: Vec<u64>,
     /// 逐文件在磁盘上是否存在（不存在/空文件为 false）。
     pub file_exists: Vec<bool>,
+    /// 逐片校验通过位图（wire 字节序，与续传控制文件同一格式）。
+    pub verified_bitfield: Vec<u8>,
 }
 
 /// 预览 `<dir>` 下某个种子的已有数据：逐片读盘校验，返回可继承的字节。
@@ -7325,6 +7349,7 @@ pub fn preview_existing_data(
         verified_pieces: check.pieces,
         file_verified,
         file_exists,
+        verified_bitfield: check.bitfield,
     }
 }
 
@@ -9003,6 +9028,76 @@ mod tests {
         assert_eq!(preview.verified_pieces, 3);
         assert_eq!(preview.verified_bytes, 6);
         assert_eq!(preview.file_verified, vec![4, 2]);
+        assert_eq!(preview.verified_bitfield, vec![0b1110_0000]);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 复用添加前预览得到的片位图：引擎启动即视为已验证，不再进入二次校验。
+    #[test]
+    fn preverified_bitfield_reuses_preview_result_without_rescan() {
+        use sha1::{Digest, Sha1};
+        use xfer_bencode::{FileEntry, Info, TorrentMeta};
+
+        let root = std::env::temp_dir().join(format!(
+            "xfer-bt-preverified-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("pack")).unwrap();
+        std::fs::write(root.join("pack/a.bin"), b"abcd").unwrap();
+        std::fs::write(root.join("pack/b.bin"), b"ef").unwrap();
+        let hash = |chunk: &[u8]| -> [u8; 20] {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            h.finalize().into()
+        };
+        let meta = TorrentMeta {
+            info: Info {
+                name: "pack".into(),
+                piece_length: 2,
+                pieces: vec![hash(b"ab"), hash(b"cd"), hash(b"ef"), hash(b"gh")],
+                files: vec![
+                    FileEntry {
+                        is_padding: false,
+                        path: vec!["a.bin".into()],
+                        length: 4,
+                    },
+                    FileEntry {
+                        is_padding: false,
+                        path: vec!["b.bin".into()],
+                        length: 4,
+                    },
+                ],
+                multi_file: true,
+                private: false,
+            },
+            info_hash: [8; 20],
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            raw_bencode: None,
+            raw_info: None,
+        };
+        let config = TorrentConfig {
+            dir: root.clone(),
+            ..Default::default()
+        };
+        let engine = TorrentEngine::new_with_preverified(
+            meta,
+            config,
+            Some(vec![0b1110_0000]),
+        )
+        .unwrap();
+        assert!(!engine.is_verifying());
+        assert_eq!(engine.verified_bitfield(), vec![0b1110_0000]);
+        assert_eq!(engine.bitfield(), Some(vec![0b1110_0000]));
+        assert_eq!(engine.progress().done, 6);
 
         std::fs::remove_dir_all(&root).ok();
     }
