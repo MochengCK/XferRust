@@ -7748,9 +7748,10 @@ fn playlist_retry_backoff(attempt: u32) -> Duration {
     Duration::from_secs(secs.min(15))
 }
 
-/// 是否为值得同 URI 重试的瞬态失败：连接类/超时/中途断流/5xx
-/// 都可立即重试（分片走控制文件续传、单连接走 Range 续传，
-/// 重试成本只有剩余部分）；4xx、本地 IO、取消不重试。
+/// 是否为值得同 URI 重试的瞬态失败：连接类/超时/中途断流/5xx 以及
+/// 408（请求超时）/425（过早）/429（限流）都可立即重试（分片走控制文件
+/// 续传、单连接走 Range 续传，重试成本只有剩余部分）；其余 4xx、本地 IO、
+/// 取消不重试。
 fn is_transient_failure(f: &TaskFailure) -> bool {
     use xfer_http::HttpError;
     match f {
@@ -7760,7 +7761,9 @@ fn is_transient_failure(f: &TaskFailure) -> bool {
             | HttpError::Protocol(_)
             | HttpError::ShortRead,
         ) => true,
-        TaskFailure::Http(HttpError::Http(code)) => *code >= 500,
+        TaskFailure::Http(HttpError::Http(code)) => {
+            *code >= 500 || matches!(*code, 408 | 425 | 429)
+        }
         _ => false,
     }
 }
@@ -7774,9 +7777,11 @@ fn is_transient_failure(f: &TaskFailure) -> bool {
 ///   于是这类失败变成"续传 + 换签名"而不是"任务失败"。
 /// - `408` / `425` / `429`：CDN 边缘瞬时状态 / 限流，退避后再来即可。
 ///
-/// 为什么不在 [`is_transient_failure`] 里一起放开：普通 HTTP 任务（单文件）
-/// 没有办法"换地址"，403/401 重试 3 次纯属浪费用户 4 秒；而 HLS 的清单天然
-/// 支持重新协商。两地判据分开是刻意的。
+/// 为什么不在 [`is_transient_failure`] 里一起放开 401/403/410：普通 HTTP
+/// 任务（单文件）没有办法"换地址"，这类凭证/防盗链相关的拒绝重试 3 次
+/// 纯属浪费用户 4 秒；而 HLS 的清单天然支持重新协商，能换到新地址。
+/// （408/425/429 属无状态瞬时拒绝，已由 [`is_transient_failure`] 统一覆盖，
+/// 这里保留只是为清单路径的完整语义兜底，不会重复重试。）
 fn is_transient_playlist_failure(f: &TaskFailure) -> bool {
     use xfer_http::HttpError;
     if is_transient_failure(f) {
@@ -8094,7 +8099,7 @@ async fn try_uri(
     let mut sink = ResumeSink::new(task.clone(), path, mode);
     // 任务级限速器（单任务优先覆盖，未设置跟随全局，启动时同步一次）
     let limiter = task.http_task_limiter();
-    let done = xfer_http::download_with(
+    let done = match xfer_http::download_with(
         client,
         uri,
         start,
@@ -8103,7 +8108,25 @@ async fn try_uri(
         Some(&limiter),
         &headers,
     )
-    .await?;
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            // 与分片路径对齐：失败/取消退出时把实时落盘进度与连接数
+            // 回填到共享状态。旧实现这里直接 `?` 返回，sh.completed 停留
+            // 在 begin 基线、connections 停在 1，重试/切镜像时界面进度
+            // 会被打回起点，任务详情还残留一条幽灵连接。
+            let completed = task.completed_live();
+            {
+                let mut sh = task.shared.lock().unwrap();
+                sh.completed = completed;
+                sh.connections = 0;
+            }
+            task.completed_atomic.store(completed, Ordering::Relaxed);
+            task.connections_atomic.store(0, Ordering::Relaxed);
+            return Err(TaskFailure::Http(e));
+        }
+    };
 
     // 总长度以传输响应为准（重定向后可能不同）
     {

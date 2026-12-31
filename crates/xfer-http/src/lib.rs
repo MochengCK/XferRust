@@ -281,10 +281,13 @@ impl HttpError {
 
 /// 探测时的响应体排空上限（见 [`probe_with`]）。
 ///
-/// 小请求（`Range: 0-0` 的 1 字节 206、几 KB 的清单）都能整份读完、
-/// 连接得以复用；直播/巨型响应读到上限即断开，探测绝不挂死、也不
-/// 白白吞下整个文件。
+/// 只对 206（`Range: 0-0` 正常只回 1 字节）做有界排空，让连接能复用；
+/// 200 响应体是**整个资源**，读 64KB 纯属白费流量/等待（慢服务器上首块
+/// 可能要好几百毫秒），统一直接释放。
 const PROBE_DRAIN_LIMIT: u64 = 64 * 1024;
+/// 探测排空的总时限：即使 206 对端只发响应头、迟迟不给那 1 字节，
+/// 也不能让探测跟着挂死；超时直接放弃复用，结果（响应头已拿到）照常返回。
+const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 资源探测结果。
 #[derive(Debug, Clone)]
@@ -503,25 +506,34 @@ pub async fn probe_with(
     if cancel.is_cancelled() {
         return Err(HttpError::Cancelled);
     }
-    let resp = apply_headers(client.get(url), headers)
-        .header("Range", "bytes=0-0")
-        .send()
-        .await
-        .map_err(|e| HttpError::from_reqwest(&e))?;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+        r = apply_headers(client.get(url), headers)
+            .header("Range", "bytes=0-0")
+            .send() => r.map_err(|e| HttpError::from_reqwest(&e))?,
+    };
     let status = resp.status();
     let headers = resp.headers().clone();
     let final_url = resp.url().to_string();
-    // 有界排空响应体再释放：小响应（1 字节 206、小清单）读完就能让连接
-    // （与 TLS 会话）被后续下载请求复用；但**绝不能无界追随** —— 直播流
-    // 是永不结束的 chunked 响应，以前这里会把探测挂死（FLV 直播地址，
-    // 以及任何"忽略 Range、整文件重发"的服务器）。上限之外直接断开，
-    // 代价只是一次重新握手。
+    // 只排空 206（bytes=0-0 正常只有 1 字节，读完即可复用连接/TLS 会话）。
+    // 200 是整文件，排空 64KB 既浪费流量又会让慢服务器拖慢探测；其他状态
+    // 也没有复用价值。排空本身有总时限，并响应取消，避免对端只发头不发体
+    // 时把探测挂住。
     let mut resp = resp;
-    let mut drained = 0u64;
-    while drained < PROBE_DRAIN_LIMIT {
-        match resp.chunk().await {
-            Ok(Some(c)) => drained += c.len() as u64,
-            _ => break,
+    if status.as_u16() == 206 {
+        let drain_deadline = tokio::time::Instant::now() + PROBE_DRAIN_TIMEOUT;
+        let mut drained = 0u64;
+        while drained < PROBE_DRAIN_LIMIT {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+                n = tokio::time::timeout_at(drain_deadline, resp.chunk()) => n,
+            };
+            match next {
+                Ok(Ok(Some(c))) => drained += c.len() as u64,
+                _ => break,
+            }
         }
     }
 
@@ -701,30 +713,39 @@ pub async fn download_with(
         if pos > 0 {
             req = req.header("Range", format!("bytes={pos}-"));
         }
-        let resp = match tokio::time::timeout(FIRST_BYTE_TIMEOUT, req.send()).await {
-            // 首字节迟迟不来：与"读静默"同类，按可重连瞬态处理
-            Err(_) => {
-                stall_retry(cancel, &mut idle_attempts, HttpError::Timeout, MAX_STALL_ATTEMPTS)
-                    .await?;
-                continue;
-            }
-            Ok(Err(e)) => {
-                let err = HttpError::from_reqwest(&e);
-                if !err.is_retryable() {
-                    return Err(err);
+        let send_fut = tokio::time::timeout(FIRST_BYTE_TIMEOUT, req.send());
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+            r = send_fut => match r {
+                // 首字节迟迟不来：与"读静默"同类，按可重连瞬态处理
+                Err(_) => {
+                    stall_retry(cancel, &mut idle_attempts, HttpError::Timeout, MAX_STALL_ATTEMPTS)
+                        .await?;
+                    continue;
                 }
-                // 建连/协议类失败：少量重试后交给上层的镜像切换
-                // （比静默类少，避免在坏服务器上耗掉整轮预算）
-                stall_retry(cancel, &mut idle_attempts, err, MAX_CONN_ATTEMPTS).await?;
-                continue;
-            }
-            Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let err = HttpError::from_reqwest(&e);
+                    if !err.is_retryable() {
+                        return Err(err);
+                    }
+                    // 建连/协议类失败：少量重试后交给上层的镜像切换
+                    // （比静默类少，避免在坏服务器上耗掉整轮预算）
+                    stall_retry(cancel, &mut idle_attempts, err, MAX_CONN_ATTEMPTS).await?;
+                    continue;
+                }
+                Ok(Ok(r)) => r,
+            },
         };
         let status = resp.status();
         if !status.is_success() {
             return Err(HttpError::Http(status.as_u16()));
         }
         let partial = status.as_u16() == 206;
+        // 206 响应声明的区间终点（开区间）：服务器/代理给单次 Range 设了
+        // 上限时会合法地只回请求区间的子区间，读完它不算"短读"，直接
+        // 从新水位续请求剩余即可（旧实现当成短读退避 300ms/次）。
+        let mut resp_end: Option<u64> = None;
         if partial {
             // 206 必须从我们请求的偏移开始：若服务器回了错误的区间（例如
             // 忽略 Range 却仍标 206，或回了 0 起始的整段），直接写进
@@ -736,17 +757,15 @@ pub async fn download_with(
             let Some(cr) = cr else {
                 return Err(HttpError::Protocol("206 响应缺少 Content-Range".into()));
             };
-            match content_range_start(cr) {
-                Some(start) if start == pos => {}
-                Some(start) => {
-                    return Err(HttpError::Protocol(format!(
-                        "Content-Range 起始偏移 {start} 与请求偏移 {pos} 不符（{cr}）"
-                    )));
-                }
-                None => {
-                    return Err(HttpError::Protocol(format!("Content-Range 格式非法: {cr}")));
-                }
+            let Some((rstart, rend, _rtotal)) = content_range_span(cr) else {
+                return Err(HttpError::Protocol(format!("Content-Range 格式非法: {cr}")));
+            };
+            if rstart != pos {
+                return Err(HttpError::Protocol(format!(
+                    "Content-Range 起始偏移 {rstart} 与请求偏移 {pos} 不符（{cr}）"
+                )));
             }
+            resp_end = Some(rend.saturating_add(1));
         }
         if total_len.is_none() {
             total_len = if partial {
@@ -826,7 +845,11 @@ pub async fn download_with(
                 }
                 let rest = &chunk[n as usize..];
                 if let Some(l) = limiter {
-                    l.acquire(rest.len()).await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+                        _ = l.acquire(rest.len()) => {}
+                    }
                 }
                 sink.write_chunk(rest)
                     .map_err(|e| HttpError::Io(e.to_string()))?;
@@ -835,9 +858,14 @@ pub async fn download_with(
                 attempt_bytes += rest.len() as u64;
                 continue;
             }
-            // 全局限速：落盘前消费令牌，不足时等待（TCP 背压收敛速率）
+            // 全局限速：落盘前消费令牌，不足时等待（TCP 背压收敛速率）；
+            // 等待令牌期间也要立即响应暂停，不能被限速拖到下一块才退出。
             if let Some(l) = limiter {
-                l.acquire(chunk.len()).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+                    _ = l.acquire(chunk.len()) => {}
+                }
             }
             sink.write_chunk(&chunk)
                 .map_err(|e| HttpError::Io(e.to_string()))?;
@@ -845,7 +873,13 @@ pub async fn download_with(
             pos += chunk.len() as u64;
             attempt_bytes += chunk.len() as u64;
         }
-        // EOF：已知总长且未收齐 → 短读（服务器提前收尾），重连续传
+        // EOF：服务器把本次请求的区间完整交付完了（206 的 Content-Range
+        // 终点）但还不到总长 → 这是合法的"短区间"响应（服务端/代理给单次
+        // Range 设了上限），直接立刻续请求剩余，不消耗重试预算、不退避。
+        if resp_end.is_some_and(|end| pos == end) && total_len.is_some_and(|t| pos < t) {
+            continue 'attempt;
+        }
+        // 否则：已知总长且未收齐 → 短读（服务器提前收尾），重连续传
         if total_len.is_some_and(|t| pos < t) {
             stall_retry(
                 cancel,
@@ -939,20 +973,31 @@ fn total_from_content_range(value: &str) -> Option<u64> {
         .and_then(|s| s.parse().ok())
 }
 
-/// 解析 `Content-Range: bytes <start>-<end>/<total>` 的起始偏移。
+/// 解析 `Content-Range: bytes <start>-<end>/<total>`（`total` 可为 `*`）。
 ///
-/// 严格要求 `bytes ` 前缀与合法 `start-end` 数字区间，格式异常返回 None；
-/// 供 206 响应校验起始偏移必须等于本次请求的 Range 起点。
-fn content_range_start(value: &str) -> Option<u64> {
+/// 严格要求 `bytes ` 前缀与合法 `start-end` 数字区间（`end >= start`），
+/// 格式异常返回 None；返回 `(start, end, total)`，`total` 为 `*`/非法时
+/// 为 None。分片与单连接路径都用它校验响应区间、识别"服务器只给了较短
+/// 区间"的合法 206（RFC 7233 允许服务端返回请求区间的一个子区间）。
+fn content_range_span(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, _total) = rest.split_once('/')?;
+    let (range, total) = rest.split_once('/')?;
     let (start, end) = range.trim().split_once('-')?;
     let start: u64 = start.trim().parse().ok()?;
     let end: u64 = end.trim().parse().ok()?;
     if end < start {
         return None;
     }
-    Some(start)
+    let total = total.trim().parse::<u64>().ok();
+    Some((start, end, total))
+}
+
+/// 解析 `Content-Range: bytes <start>-<end>/<total>` 的起始偏移。
+///
+/// 严格要求 `bytes ` 前缀与合法 `start-end` 数字区间，格式异常返回 None；
+/// 供 206 响应校验起始偏移必须等于本次请求的 Range 起点。
+fn content_range_start(value: &str) -> Option<u64> {
+    content_range_span(value).map(|(start, _, _)| start)
 }
 
 /// 解析 `Content-Disposition` 中的文件名（`filename*` 优先于 `filename`）。
@@ -1685,5 +1730,116 @@ mod tests {
         // 前缀后继续写 64KB..256KB。最终内容必须与源文件一致。
         assert_eq!(sink.buf.len(), total, "前缀丢弃后字节数应恰好补齐");
         assert_eq!(&sink.buf[..total], &expect[..], "跳过前缀后内容错位");
+    }
+
+    /// 回归：服务器忽略 Range 返回 200（整文件流式响应）时，探测绝不能
+    /// 去排空响应体——那会把 64KB 慢吞吞地读一遍、再丢弃重下；慢源上首块
+    /// 迟迟不来时探测还会跟着挂住。只拿响应头就应立即返回。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_200_does_not_wait_for_body() {
+        use axum::http::{header, StatusCode};
+        use bytes::Bytes;
+        let app = axum::Router::new().route(
+            "/big.bin",
+            axum::routing::get(|| async {
+                let stream = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"x"))
+                });
+                let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(header::CONTENT_LENGTH, "1048576".parse().unwrap());
+                resp
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cancel = CancellationToken::new();
+        let p = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe(&build_client(), &format!("http://{addr}/big.bin"), &cancel),
+        )
+        .await
+        .expect("探测等待了 200 响应体（排空整文件）")
+        .unwrap();
+        assert_eq!(p.total_len, Some(1_048_576));
+        assert!(!p.accepts_ranges);
+    }
+
+    /// 回归：服务器给单次 Range 响应设了长度上限（206 的 Content-Range
+    /// 终点小于请求区间终点）是 RFC 7233 允许的合法子区间，不是短读。
+    /// 读满它声明的区间后必须立刻续请求剩余，既不退避也不消耗失败预算。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_conn_capped_206_ranges_continue_without_backoff() {
+        use axum::http::{header, HeaderValue, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const TOTAL: usize = 1024 * 1024;
+        const CAP: usize = 64 * 1024;
+        let data: Arc<Vec<u8>> = Arc::new((0..TOTAL).map(|i| (i % 251) as u8).collect());
+        let expect = data.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_srv = requests.clone();
+        let app = axum::Router::new().route(
+            "/cap.bin",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let data = data.clone();
+                let requests = req_srv.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let start = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let to = (start + CAP).min(data.len());
+                    let mut resp = axum::response::Response::new(axum::body::Body::from(
+                        data[start..to].to_vec(),
+                    ));
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    resp.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&format!(
+                            "bytes {}-{}/{}",
+                            start,
+                            to - 1,
+                            data.len()
+                        ))
+                        .unwrap(),
+                    );
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cancel = CancellationToken::new();
+        let mut sink = BufSink2 { buf: vec![] };
+        let done = tokio::time::timeout(
+            Duration::from_secs(2),
+            download_with(
+                &build_client(),
+                &format!("http://{addr}/cap.bin"),
+                0,
+                &cancel,
+                &mut sink,
+                None,
+                &[],
+            ),
+        )
+        .await
+        .expect("短 206 区间被当成短读逐个退避")
+        .expect("服务器合法返回子区间不应失败");
+        assert_eq!(done.total_len, Some(TOTAL as u64));
+        assert!(requests.load(Ordering::SeqCst) > 4, "应多次续请求");
+        assert_eq!(sink.buf.len(), TOTAL);
+        assert_eq!(&sink.buf[..], &expect[..]);
     }
 }

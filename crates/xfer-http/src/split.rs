@@ -42,6 +42,12 @@ use crate::HttpError;
 
 /// 段失败重试预算（超出即任务失败，交给镜像切换兜底）。
 const MAX_FAILURES: u32 = 4;
+/// 单次段尝试的"实质进展"下限（字节，与单连接路径
+/// `MIN_ATTEMPT_PROGRESS` 同口径）：拿到这么多有效字节的尝试即便以
+/// 断流/短读收尾也只是瞬态，已写字节全部保留，立即从水位续传；
+/// 不消耗失败预算、不退避（旧实现每轮都记一次失败，长连接反复中途
+/// 断开或合法短 206 区间时会把仍在大幅推进的任务判死）。
+const SEG_MIN_ATTEMPT_PROGRESS: u64 = 1024;
 /// 单协程连续短读上限：尾段断流通常一两次恢复，不占失败预算；
 /// 连续超阈值才折抵一次失败，保留对"恒坏服务器"的最终失败能力。
 const MAX_SHORT_READS: u32 = 8;
@@ -99,24 +105,33 @@ fn idle_timeout(learned_gap: Duration) -> Duration {
 /// 给足建连与首包时间；一旦开始出数据，间隙判据收紧到 3s。
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 段租约：持有者连续该时长无字节落盘即视为搁浅，写线程把剩余区间
-/// **转交**给新连接（见 [`Writer::handoff`]）。
+/// 段租约（写线程侧兜底）：持有者连续 [`Seg::lease_timeout`] 无字节落盘
+/// 即视为搁浅，写线程把剩余区间**转交**给新连接（见 [`Writer::handoff`]）。
 ///
-/// 与读空闲超时的分工：读空闲让持有者自己重连（大多数情况够用）；
-/// 租约由写线程换人，覆盖持有者来不及或无法自救的场合（连接半死但
-/// 读没超时、需要一条全新连接绕过服务器对旧连接的限速、协程扑在
-/// 别的等待上）。刻意略大于读空闲超时，避免两条自救路径抢跑。
-const SEG_LEASE: Duration = Duration::from_secs(4);
+/// 租约必须**晚于**持有者自己的读空闲/首块超时，否则会在健康连接应有的
+/// 等待窗口内抢跑（旧实现固定 4s：慢首包 5s 的服务器上请求被反复转交、
+/// 旧持有者收到的数据因段已了结被丢弃 → 永远下不完；4s 一块的健康慢速
+/// 服务器也会每 4s 被切一次）。现在：首块前宽限 [`FIRST_BYTE_LEASE`]；
+/// 首块之后由工作协程随每块写入更新为 `idle_timeout(learned_gap) + 余量`。
+const LEASE_MARGIN: Duration = Duration::from_secs(1);
+/// 首字节租约宽限：请求派发后、首块落盘前。响应头等待与首块等待各可达
+/// [`FIRST_BYTE_TIMEOUT`]（15s），租约取两者之和再加余量，只作
+/// 「协程卡在别处/彻底失联」的最后兜底。
+const FIRST_BYTE_LEASE: Duration = Duration::from_secs(31);
+/// 自适应初始切分的单段下限（512KiB）：按配置并发铺满起步连接的同时，
+/// 不把几十 KB 的小文件拆成碎 Range 请求（每条新连接都要付握手/RTT
+/// 成本，反而拖慢小文件）；512KiB 一段对小文件仍保持单连接直下。
+const ADAPTIVE_INITIAL_MIN_SEG: u64 = 512 * 1024;
 /// 转交阈值（整段 / 最小）：剩余 ≤ [`HANDOFF_WHOLE_MAX`] 时整个剩余区间
 /// 交给新连接；否则只转交后半、持有者保留前半再给一次机会。
 /// 小于 [`HANDOFF_MIN`] 的尾巴不值得另开连接（读空闲重连即可）。
 const HANDOFF_WHOLE_MAX: u64 = 4 * 1024 * 1024;
 const HANDOFF_MIN: u64 = 32 * 1024;
 
-/// 停滞看门狗阈值：全局无字节落盘达到该时长即强制回收搁浅段。
-/// 租约（[`SEG_LEASE`]）已覆盖"持有者搁浅"，本看门狗只兜底
-/// "段既无人持有、也不在队列"的理论缺口（出队/归还竞态引入的 bug），
-/// 因此取值远大于租约、只作最后防线。
+/// 停滞看门狗阈值：全局无字节落盘达到该时长触发回收检查。
+/// 段租约（[`Seg::lease_timeout`]）已覆盖"持有者搁浅"，本看门狗只兜底
+/// "段既无人持有、也不在队列"的理论缺口（出队/归还竞态引入的 bug）以及
+/// 持有者超过自身租约的极端卡死，因此取值远大于常规租约、只作最后防线。
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// 控制文件的最小落盘间隔（节流 fsync）。
 const CTRL_SAVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -152,10 +167,12 @@ const PERF_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone)]
 pub struct SplitOptions {
     /// 目标并发连接数（已与 split / max-connection-per-server 取 min）。
-    /// 自适应模式启用时作为初始连接数。
+    /// 自适应模式启用时作为初始连接数：初始段数会按该并发度铺满
+    /// （文件很小、每段不足 [`ENDGAME_MIN_SPLIT`] 时除外）；固定模式下
+    /// 才严格按它约束初始段数。
     pub connections: usize,
-    /// 最小分段大小（字节），既是对冲切分的下限，也约束初始段数——
-    /// 过小会让 Range 请求往返开销占比过高。
+    /// 最小分段大小（字节）：固定模式下约束初始段数，也是常规阶段
+    /// 对冲切分的下限——过小会让 Range 请求往返开销占比过高。
     pub min_split_size: u64,
     /// 自适应调度配置（None = 固定连接数传统模式）。
     pub adaptive: Option<AdaptiveConfig>,
@@ -720,9 +737,17 @@ enum ToWriter {
         seg: usize,
         offset: u64,
         data: Bytes,
+        /// 本连接当前应享受的段租约（持有者读空闲超时 + 余量）：
+        /// 写线程据此知道这条连接"慢而活着"时该等多久，不会用固定的
+        /// 短租约误伤健康慢连接。
+        lease: Duration,
         /// 写缓冲预算许可：随消息一起持有，落盘后随本枚举值释放。
         _permit: OwnedSemaphorePermit,
     },
+    /// 持有者仍在正常等待（如全局限速令牌、写缓冲预算）时的续租：
+    /// 连接刚收到数据、只是被本端限速压着还没入队落盘，不应被写线程
+    /// 当成搁浅段转交（旧固定 4s 租约在低限速下会反复误切）。
+    Renew { seg: usize, lease: Duration },
     /// 交还当前段并领取新任务；`failures` 为该协程累计失败次数，
     /// 写线程据此决定让其退休（还有其他协程存活时）。
     Next {
@@ -752,6 +777,14 @@ enum Assignment {
         seg: usize,
         from: u64,
         end: Arc<AtomicU64>,
+        /// 段已整体转交/了结时取消：持有者立即中止旧请求并归还！
+        /// 没有它，被转交的旧连接要一直读到读空闲超时（最长 30s）
+        /// 才释放协程，池满时新段根本没人接手。
+        abort: CancellationToken,
+        /// 段级累计接收字节（跨重试/转手单调不减，供自适应调度判定
+        /// 吞吐与停滞；旧实现按单次请求清零，重试后调度器看到"字节倒退"
+        /// 会把仍在推进的新连接误判为停滞）。
+        rx: Arc<AtomicU64>,
     },
     /// 无段可领，停靠片刻再来。
     Park { ms: u64 },
@@ -791,8 +824,16 @@ struct Seg {
     holders: usize,
     /// 最近一次有字节落盘的时刻（段租约的续租点）。
     last_progress: Instant,
+    /// 当前允许的无进展时长：新派发时为 [`FIRST_BYTE_LEASE`]，写入时
+    /// 由持有者按自己的读空闲超时（含慢块间隔学习）+ [`LEASE_MARGIN`]
+    /// 续租。租约永远晚于持有者的自救阈值，避免抢跑误伤慢而活的连接。
+    lease_timeout: Duration,
     /// 与工作协程共享的端点（收缩广播）。
     end_shared: Arc<AtomicU64>,
+    /// 段级累计接收字节（跨重试/换手单调递增）。
+    rx_total: Arc<AtomicU64>,
+    /// 整段转交/看门狗回收时取消：旧持有者立即停止旧请求。
+    abort: CancellationToken,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1023,7 +1064,10 @@ impl Writer {
                     queued: !done,
                     holders: 0,
                     last_progress: Instant::now(),
+                    lease_timeout: FIRST_BYTE_LEASE,
                     end_shared: Arc::new(AtomicU64::new(s.e)),
+                    rx_total: Arc::new(AtomicU64::new(0)),
+                    abort: CancellationToken::new(),
                 });
             }
         } else {
@@ -1033,10 +1077,25 @@ impl Writer {
             let remain = total - base;
             if remain > 0 {
                 let workers = opts.connections.max(1);
-                let by_min = remain.div_ceil(opts.min_split_size).max(1) as usize;
+                let by_min = remain.div_ceil(opts.min_split_size.max(1)).max(1) as usize;
                 // 初始段数 ∈ [1, 2×workers]：上限防小文件碎片化，
                 // 下限保住并行度（配合对冲切分动态均衡）。
-                let nseg = by_min.clamp(1, workers * 2);
+                //
+                // 自适应模式（引擎默认）下 `connections` 就是"起步并发度"：
+                // 若仍按 min_split_size（默认 4MiB）限制初始段数，20MB 文件
+                // 起步只有 5 段/5 条连接、8MB 只有 2 条（<64MB 虽已进入尾声
+                // 允许细切，但初始只拉起 min(connections, 段数) 个协程），
+                // 要等调度器 1s 一次评估 + 500ms 心跳慢慢爬坡——按连接限速
+                // 的服务器上中等文件白白慢几倍。这里按配置并发铺满，但每段
+                // 至少 ADAPTIVE_INITIAL_MIN_SEG（512KiB），小文件不至于被拆
+                // 成碎 Range 请求白付握手开销。固定模式保持 min_split_size 语义。
+                let nseg = if opts.adaptive.is_some() {
+                    let parallel =
+                        ((remain / ADAPTIVE_INITIAL_MIN_SEG).max(1) as usize).min(workers);
+                    by_min.max(parallel).clamp(1, workers * 2)
+                } else {
+                    by_min.clamp(1, workers * 2)
+                };
                 let mut prev = base;
                 for i in 1..=nseg {
                     let end = base + remain * (i as u64) / (nseg as u64);
@@ -1048,7 +1107,10 @@ impl Writer {
                         queued: true,
                         holders: 0,
                         last_progress: Instant::now(),
+                        lease_timeout: FIRST_BYTE_LEASE,
                         end_shared: Arc::new(AtomicU64::new(end)),
+                        rx_total: Arc::new(AtomicU64::new(0)),
+                        abort: CancellationToken::new(),
                     });
                     prev = end;
                 }
@@ -1134,7 +1196,7 @@ impl Writer {
         }
     }
 
-    fn on_write(&mut self, sid: usize, offset: u64, data: &[u8]) {
+    fn on_write(&mut self, sid: usize, offset: u64, data: &[u8], lease: Duration) {
         if self.fatal.is_some() {
             return;
         }
@@ -1160,8 +1222,10 @@ impl Writer {
             return;
         }
         seg.written = offset + n as u64 - seg.start;
-        // 段续租：有字节落盘就不再算搁浅
+        // 段续租：有字节落盘就不再算搁浅；租约跟随持有者自己学到的
+        // 读空闲阈值（慢块服务器不会被固定短租约反复切走）。
         seg.last_progress = Instant::now();
+        seg.lease_timeout = lease;
         self.stats.completed.fetch_add(n as u64, Ordering::Relaxed);
         if let Some(p) = &self.pieces {
             p.add_range(offset, n as u64);
@@ -1176,6 +1240,20 @@ impl Writer {
         if self.todo == 0 && !self.finished {
             self.finished = true;
             self.done_notify.notify_one();
+        }
+    }
+
+    /// 持有者等待本端限速/预算时的续租（已收到数据但尚未入队落盘）。
+    /// 只刷新段级租约，不更新全局落盘计时（全局仍由真实写入驱动看门狗）。
+    fn on_renew(&mut self, sid: usize, lease: Duration) {
+        if self.fatal.is_some() {
+            return;
+        }
+        if let Some(seg) = self.segs.get_mut(sid) {
+            if !seg.done && seg.holders > 0 {
+                seg.last_progress = Instant::now();
+                seg.lease_timeout = lease;
+            }
         }
     }
 
@@ -1211,7 +1289,10 @@ impl Writer {
             queued: true,
             holders: 0,
             last_progress: Instant::now(),
+            lease_timeout: FIRST_BYTE_LEASE,
             end_shared: Arc::new(AtomicU64::new(old_end)),
+            rx_total: Arc::new(AtomicU64::new(0)),
+            abort: CancellationToken::new(),
         });
         self.queue.push_back(nsid);
         nsid
@@ -1281,8 +1362,11 @@ impl Writer {
         };
         self.split_off(sid, cut);
         if cut == pos {
-            // 剩余整段已切走：原段就此了结（迟到写入被 on_write 丢弃）
+            // 剩余整段已切走：原段就此了结（迟到写入被 on_write 丢弃），
+            // 并取消旧持有者的请求——旧连接立即退出归还协程/连接，池满
+            // 时它会马上领取新段重连，而不是干等到读空闲超时（最长 30s）。
             self.segs[sid].done = true;
+            self.segs[sid].abort.cancel();
         }
         self.segs[sid].last_progress = Instant::now();
         tracing::debug!(
@@ -1311,8 +1395,9 @@ impl Writer {
         }
     }
 
-    /// 租约回收：持有中但连续 [`SEG_LEASE`] 无字节落盘的段，剩余区间
-    /// 直接转交给新连接（转交即让"此刻正在等活"的协程立刻接手）。
+    /// 租约回收：持有中但超过本段租约（首块宽限 / 读空闲+余量）无字节
+    /// 落盘的段，剩余区间直接转交给新连接（转交即让"此刻正在等活"的
+    /// 协程立刻接手）。
     fn reclaim_stalled(&mut self) {
         if self.finished || self.fatal.is_some() || self.todo == 0 {
             return;
@@ -1325,7 +1410,7 @@ impl Writer {
                     && !s.queued
                     && s.holders > 0
                     && s.end - s.start > s.written
-                    && s.last_progress.elapsed() >= SEG_LEASE
+                    && s.last_progress.elapsed() >= s.lease_timeout
             };
             if stalled && self.handoff(i, false, false) {
                 reclaimed += 1;
@@ -1366,29 +1451,46 @@ impl Writer {
         // 派发空区间会发出非法 Range 请求。
         while let Some(sid) = self.queue.pop_front() {
             if let Some(seg) = self.segs.get_mut(sid) {
-                if seg.done {
+                // done：在途写入竞态把段写完；!queued：队列残留重复项
+                // （同一段只能有一个未派发的队列槽位）——两者都必须跳过，
+                // 否则同一段会被同时派给两名协程，第二条流纯属重复请求、
+                // 白白消耗服务器与本端带宽。
+                if seg.done || !seg.queued {
                     continue;
                 }
                 seg.queued = false;
                 seg.holders += 1;
                 seg.last_progress = Instant::now();
+                seg.lease_timeout = FIRST_BYTE_LEASE;
                 let from = seg.start + seg.written;
                 return Assignment::Work {
                     seg: sid,
                     from,
                     end: seg.end_shared.clone(),
+                    abort: seg.abort.clone(),
+                    rx: seg.rx_total.clone(),
                 };
             }
         }
         if let Some(sid) = self.try_steal() {
+            // try_steal 经 split_off 把新段放进了队列；这里立刻由当前
+            // 协程接手，必须把它的队列项一并取走——否则下一名空闲协程
+            // 会从队列再领到同一段，两条连接重复下载同一区间（后到的
+            // 写被水位守卫丢弃，徒增请求数与带宽）。
+            if let Some(pos) = self.queue.iter().position(|&x| x == sid) {
+                self.queue.remove(pos);
+            }
             let seg = &mut self.segs[sid];
             seg.queued = false;
             seg.holders += 1;
             seg.last_progress = Instant::now();
+            seg.lease_timeout = FIRST_BYTE_LEASE;
             return Assignment::Work {
                 seg: sid,
                 from: seg.start,
                 end: seg.end_shared.clone(),
+                abort: seg.abort.clone(),
+                rx: seg.rx_total.clone(),
             };
         }
         // 失败较多的协程退休（至少保留一名存活；池子随后由
@@ -1410,10 +1512,11 @@ impl Writer {
     /// 停滞兜底看门狗：全局长时间无任何字节落盘时，把"不在队列且无人
     /// 正常流转"的未完成段剩余区间整体转交。
     ///
-    /// 第一道防线是段租约（[`SEG_LEASE`]，4s、按段判定），本看门狗只兜底
+    /// 第一道防线是段租约（[`Seg::lease_timeout`]，按段动态判定），本看门狗只兜底
     /// 理论缺口——"段既不在队列、也没有持有者"（出队/归还竞态引入的 bug）
-    /// 与"协程扑在非预期等待上"。因此阈值取 [`STALL_TIMEOUT`]（15s），
-    /// 远大于租约，只在所有常规路径都失效时才出手。
+    /// 与持有者超过自身租约仍未落盘的极端卡死。因此阈值取 [`STALL_TIMEOUT`]（15s），
+    /// 无人持有的段到点即回收；有人持有的段还须其自身租约也过期（慢首包/
+    /// 慢而活的连接不会被全局 15s 误转交），只在所有常规路径都失效时才出手。
     fn watchdog_requeue_stalled(&mut self) {
         if self.finished || self.fatal.is_some() || self.todo == 0 {
             return;
@@ -1425,7 +1528,13 @@ impl Writer {
         for i in 0..self.segs.len() {
             let stalled = {
                 let s = &self.segs[i];
-                !s.done && !s.queued && s.end - s.start > s.written
+                !s.done
+                    && !s.queued
+                    && s.end - s.start > s.written
+                    // 有人持有的段只在它自己的租约也过期后才算搁浅：
+                    // 否则慢首包/慢而活的连接会被全局 15s 看门狗误转交，
+                    // 旧数据被丢弃 → 请求反复重启、进度永不前进。
+                    && (s.holders == 0 || s.last_progress.elapsed() >= s.lease_timeout)
             };
             if stalled && self.handoff(i, true, true) {
                 requeued += 1;
@@ -1682,7 +1791,14 @@ fn writer_loop(mut w: Writer, mut rx: mpsc::Receiver<ToWriter>) {
     w.alive = w.spawn_count();
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
-            ToWriter::Write { seg, offset, data, .. } => w.on_write(seg, offset, &data),
+            ToWriter::Write {
+                seg,
+                offset,
+                data,
+                lease,
+                ..
+            } => w.on_write(seg, offset, &data, lease),
+            ToWriter::Renew { seg, lease } => w.on_renew(seg, lease),
             ToWriter::Next {
                 release,
                 failures,
@@ -1773,7 +1889,14 @@ async fn run_worker(ctx: WorkerCtx) {
             Some(a) => a,
             None => return, // 写线程已死
         };
-        let Assignment::Work { seg, from, end } = assign else {
+        let Assignment::Work {
+            seg,
+            from,
+            end,
+            abort,
+            rx,
+        } = assign
+        else {
             match assign {
                 Assignment::Done | Assignment::Retire => return,
                 Assignment::Park { ms } => {
@@ -1786,7 +1909,11 @@ async fn run_worker(ctx: WorkerCtx) {
                 Assignment::Work { .. } => unreachable!(),
             }
         };
-        match run_segment(&ctx, seg, from, &end).await {
+        if ctx.stop.is_cancelled() {
+            return;
+        }
+        let mut received = 0u64;
+        match run_segment(&ctx, seg, from, &end, &abort, &rx, &mut received).await {
             Ok(()) => {
                 failures = 0;
                 short_reads = 0;
@@ -1797,6 +1924,21 @@ async fn run_worker(ctx: WorkerCtx) {
                     // 服务器实际不支持分段请求：整体回退单连接
                     let _ = ctx.tx.send(ToWriter::Fatal { err: e }).await;
                     return;
+                }
+                // 404/403/410 等非瞬态错误重试也不会变：立刻失败让上层
+                // 切镜像/换源。旧实现把它们也耗在 4 次原地重试+退避上。
+                if !e.is_retryable_segment() {
+                    let _ = ctx.tx.send(ToWriter::Fatal { err: e }).await;
+                    return;
+                }
+                // 本次尝试已有实质进展（断流/读超时/短读前已落盘 ≥1KiB）：
+                // 已写字节保留在水位里，立即从水位续传，不耗失败预算、
+                // 不退避。长连接反复中途断开时任务仍能稳步走完。
+                if received >= SEG_MIN_ATTEMPT_PROGRESS {
+                    failures = 0;
+                    short_reads = 0;
+                    release = Some((seg, true));
+                    continue;
                 }
                 let is_short_read = matches!(e, HttpError::ShortRead);
                 if is_short_read {
@@ -1904,12 +2046,21 @@ impl Drop for ConnMeter<'_> {
 ///
 /// 自适应模式启用时，采样 RTT / 吞吐 / 连接建立时间并上报给调度器；
 /// 同时把本条请求登记进连接表（界面"连接详情"逐连接展示的数据源）。
+///
+/// `abort`：段被整段转交/看门狗回收时取消，旧请求立即退出归还连接。
+/// `rx_total`：段级累计接收字节（跨尝试/换手单调递增，供调度器判定）。
+/// `received`：本次尝试收到的字节数（调用方据此区分"瞬态断流"与
+/// "连不上/零进展"，带实质进展的重试不消耗失败预算）。
 async fn run_segment(
     ctx: &WorkerCtx,
     seg: usize,
     from: u64,
     end_shared: &Arc<AtomicU64>,
+    abort: &CancellationToken,
+    rx_total: &Arc<AtomicU64>,
+    received: &mut u64,
 ) -> Result<(), HttpError> {
+    *received = 0;
     /// 连接存活守卫：退出时统一标记请求结束并递减活跃计数
     /// （所有 return 路径都覆盖，含取消/错误/panic 展开）。
     struct ConnLease<'a> {
@@ -1955,15 +2106,18 @@ async fn run_segment(
     // 首字节上限：请求发出（建连/TLS/服务端首包）超过 [`FIRST_BYTE_TIMEOUT`]
     // 即按短读重连续传；不再依赖 reqwest 的 read_timeout（30s，且会消耗
     // 普通失败预算）。
-    let resp = tokio::time::timeout(
+    let send = tokio::time::timeout(
         FIRST_BYTE_TIMEOUT,
         crate::apply_headers(ctx.client.get(&*ctx.url), &ctx.headers)
             .header("Range", format!("bytes={}-{}", from, end - 1))
             .send(),
-    )
-    .await
-    .map_err(|_| HttpError::ShortRead)?
-    .map_err(|e| HttpError::from_reqwest(&e))?;
+    );
+    let resp = tokio::select! {
+        biased;
+        _ = ctx.stop.cancelled() => return Ok(()),
+        _ = abort.cancelled() => return Ok(()),
+        r = send => r.map_err(|_| HttpError::ShortRead)?.map_err(|e| HttpError::from_reqwest(&e))?,
+    };
 
     // RTT = 请求发出到首字节到达
     let rtt = t_request_start.elapsed();
@@ -2012,7 +2166,6 @@ async fn run_segment(
     let mut sent: u64 = 0;
     let mut truncated = false; // 命中对冲/转交收缩端点，提前结束
     let t_first_byte = Instant::now();
-    let mut bytes_this_seg: u64 = 0;
     // 周期上报窗口：给调度器连续的实时指标（而非段末一次性突发）
     let mut bytes_since_report: u64 = 0;
     let mut last_report = t_first_byte;
@@ -2021,8 +2174,8 @@ async fn run_segment(
     // 照样等满 10s —— 用户看到的"99% 卡十几秒"就是这么来的。
     //
     // 首块单独放宽到 [`FIRST_BYTE_TIMEOUT`]（服务端"先给响应头、再慢慢
-    // 生成首块"是正常行为；"接受请求后一直不吭声"的僵死则由段租约在
-    // 4s 内换人，不靠这条超时兜着）。
+    // 生成首块"是正常行为；"接受请求后一直不吭声"的僵死由本持有者的
+    // 首块读空闲超时重连自救，写线程租约 [`FIRST_BYTE_LEASE`] 只作最后兜底）。
     let mut gap_deadline = tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT;
     // 本连接见过的最长块间隔：静默阈值随它放宽（见 [`idle_timeout`]）
     let mut learned_gap = Duration::ZERO;
@@ -2033,9 +2186,16 @@ async fn run_segment(
         let chunk = tokio::select! {
             biased;
             _ = ctx.stop.cancelled() => return Ok(()), // 收尾由主流程统一处理
+            _ = abort.cancelled() => return Ok(()), // 段已整段转交，立刻归还连接
             c = stream.next() => match c {
                 Some(Ok(c)) => c,
-                Some(Err(e)) => return Err(HttpError::from_reqwest(&e)),
+                // 流中途连接重置/读超时（reqwest 30s）：只要此前已有字节
+                // 落盘就是瞬态断流，按短读重连续传；旧实现按普通错误消耗
+                // 失败预算，大文件长连接被远端周期掐断时会误判任务失败。
+                Some(Err(e)) => {
+                    tracing::debug!(seg, sent, error = %e, "段流读取中断，重连续传");
+                    return Err(HttpError::ShortRead);
+                }
                 None => break,
             },
             // 连接静默（对端无数据也无 FIN）→ 按短读处理：断开后从水位
@@ -2073,9 +2233,39 @@ async fn run_segment(
         } else {
             chunk.slice(..cap)
         };
-        // 全局限速：入队写线程前消费令牌，不足时等待（TCP 背压收敛）
+        // 全局限速：入队写线程前消费令牌，不足时等待（TCP 背压收敛）。
+        // 限速很低时等令牌可能远超段租约；等待期间每秒向写线程续租一次，
+        // 证明连接仍健康（只是被本端限速压着），避免被当成搁浅段反复换手。
         if let Some(l) = &ctx.limiter {
-            l.acquire(cap).await;
+            if l.rate() == 0 {
+                tokio::select! {
+                    biased;
+                    _ = ctx.stop.cancelled() => return Ok(()),
+                    _ = abort.cancelled() => return Ok(()),
+                    _ = l.acquire(cap) => {}
+                }
+            } else {
+                let mut acq = Box::pin(l.acquire(cap));
+                let lease = idle_timeout(learned_gap) + LEASE_MARGIN + Duration::from_secs(2);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.stop.cancelled() => return Ok(()),
+                        _ = abort.cancelled() => return Ok(()),
+                        _ = acq.as_mut() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                            tokio::select! {
+                                biased;
+                                _ = ctx.stop.cancelled() => return Ok(()),
+                                _ = abort.cancelled() => return Ok(()),
+                                r = ctx.tx.send(ToWriter::Renew { seg, lease }) => {
+                                    r.map_err(|_| HttpError::Io("写线程已退出".into()))?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // 入队写线程前先按字节申请预算（单片不超过预算）：
         // 写线程落盘后才归还许可，超预算时在这里等（TCP 背压，不丢吞吐）。
@@ -2084,30 +2274,41 @@ async fn run_segment(
         while off < cap {
             let n = (cap - off).min(max_slice);
             let permits = n.div_ceil(WRITE_BUFFER_PERMIT_UNIT).max(1) as u32;
-            let permit = ctx
-                .write_budget
-                .clone()
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| HttpError::Io("写缓冲许可已关闭".into()))?;
+            let permit = tokio::select! {
+                biased;
+                _ = ctx.stop.cancelled() => return Ok(()),
+                _ = abort.cancelled() => return Ok(()),
+                p = ctx.write_budget.clone().acquire_many_owned(permits) => {
+                    p.map_err(|_| HttpError::Io("写缓冲许可已关闭".into()))?
+                }
+            };
             let piece = if off == 0 && n == take.len() {
                 take.clone()
             } else {
                 take.slice(off..off + n)
             };
-            ctx.tx
-                .send(ToWriter::Write {
+            // 续租：写线程据此把本段租约设为"本连接读空闲阈值 + 余量"，
+            // 保证慢而活的连接不会被固定短租约切走。
+            let lease = idle_timeout(learned_gap) + LEASE_MARGIN;
+            tokio::select! {
+                biased;
+                _ = ctx.stop.cancelled() => return Ok(()),
+                _ = abort.cancelled() => return Ok(()),
+                r = ctx.tx.send(ToWriter::Write {
                     seg,
                     offset: pos + off as u64,
                     data: piece,
+                    lease,
                     _permit: permit,
-                })
-                .await
-                .map_err(|_| HttpError::Io("写线程已退出".into()))?;
+                }) => {
+                    r.map_err(|_| HttpError::Io("写线程已退出".into()))?;
+                }
+            }
             off += n;
         }
         sent += cap as u64;
-        bytes_this_seg += cap as u64;
+        *received += cap as u64;
+        rx_total.fetch_add(cap as u64, Ordering::Relaxed);
         bytes_since_report += cap as u64;
         // 连接详情记账：本连接已接收字节与速率（界面逐连接展示）
         meter.add(cap as u64);
@@ -2124,9 +2325,12 @@ async fn run_segment(
                     throughput_ewma: bytes_since_report as f64 / win,
                     connect_time,
                     tls_time,
-                    bytes_downloaded: bytes_this_seg,
+                    // 段级累计值单调递增：跨重试/换手不会回退，调度器
+                    // 的饱和减法才能正确算出增量，不会把仍在推进的连接
+                    // 误判为停滞。
+                    bytes_downloaded: rx_total.load(Ordering::Relaxed),
                     last_report: now,
-                    assigned_range: end - from,
+                    assigned_range: end.saturating_sub(from),
                     stall_count: 0,
                 });
                 bytes_since_report = 0;
@@ -2147,9 +2351,9 @@ async fn run_segment(
             throughput_ewma: 0.0,
             connect_time,
             tls_time,
-            bytes_downloaded: bytes_this_seg,
+            bytes_downloaded: rx_total.load(Ordering::Relaxed),
             last_report: Instant::now(),
-            assigned_range: end_shared.load(Ordering::Acquire) - from,
+            assigned_range: end_shared.load(Ordering::Acquire).saturating_sub(from),
             stall_count: 0,
         });
     }
@@ -3541,7 +3745,7 @@ mod tests {
         };
         assert_eq!(from, 0);
         // 写入一半
-        w.on_write(sid, 0, &[7u8; 1024]);
+        w.on_write(sid, 0, &[7u8; 1024], Duration::from_secs(5));
         assert_eq!(w.segs[sid].written, 1024);
         assert!(!w.segs[sid].queued);
         // Ok 释放（未完成！旧行为：不回队 → 搁浅）
@@ -3608,13 +3812,13 @@ mod tests {
         let todo0 = w.todo;
 
         // 正常推进：0..1024
-        w.on_write(sid, 0, &[1u8; 1024]);
+        w.on_write(sid, 0, &[1u8; 1024], Duration::from_secs(5));
         assert_eq!(w.segs[sid].written, 1024);
         assert_eq!(w.todo, todo0 - 1024);
 
         // 跳位写（2048 起，越过水位）：必须整体丢弃，不留空洞
         let completed = w.stats.completed.load(Ordering::Relaxed);
-        w.on_write(sid, 2048, &[2u8; 1024]);
+        w.on_write(sid, 2048, &[2u8; 1024], Duration::from_secs(5));
         assert_eq!(w.segs[sid].written, 1024, "跳位写不得推进水位");
         assert_eq!(w.todo, todo0 - 1024, "跳位写不得扣减 todo");
         assert_eq!(
@@ -3624,7 +3828,7 @@ mod tests {
         );
 
         // 恰好衔接水位的写：正常接受
-        w.on_write(sid, 1024, &[3u8; 1024]);
+        w.on_write(sid, 1024, &[3u8; 1024], Duration::from_secs(5));
         assert_eq!(w.segs[sid].written, 2048);
         assert_eq!(w.todo, todo0 - 2048);
     }
@@ -3664,7 +3868,7 @@ mod tests {
             panic!();
         };
         w.segs[sid].holders = 1;
-        w.on_write(sid, 0, &[9u8; 1024]);
+        w.on_write(sid, 0, &[9u8; 1024], Duration::from_secs(5));
         assert!(!w.segs[sid].queued);
         let todo_before = w.todo;
         let end_before = w.segs[sid].end;
@@ -3677,6 +3881,9 @@ mod tests {
         // 快进停滞时间：libstd 无法 mock Instant，直接把进度时间拨回
         // 过去模拟长时间无进度
         w.last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_secs(1);
+        // 持有者自身的段租约也须已过期：慢首包/慢而活的连接不会因
+        // 全局 15s 无写入被看门狗误转交（它可能仍在首个 15s 读等待内）。
+        w.segs[sid].last_progress = Instant::now() - STALL_TIMEOUT - Duration::from_secs(1);
         w.watchdog_requeue_stalled();
         // 转交语义：剩余区间切为新段入队（原段被截断到水位），
         // todo 不变、字节不丢
@@ -3687,6 +3894,179 @@ mod tests {
         assert_eq!(w.segs[nsid].start, 1024, "新段起点 = 原段水位");
         assert_eq!(w.segs[nsid].end, end_before, "新段覆盖原剩余区间");
         assert!(w.segs[sid].done, "原段截断到水位后即了结");
+    }
+
+    /// 回归：偷取切分产生的新段由当前协程立刻接手，不得继续留在队列里
+    /// （旧实现只把 queued 置 false 却没出队，下一名空闲协程会把同一段
+    /// 再领一遍，两条连接重复下载同一区间，浪费带宽）。
+    #[test]
+    fn steal_assignment_removes_new_seg_from_queue() {
+        let dir = tmpdir("steal-queue");
+        let notify = Arc::new(Notify::new());
+        let fatal: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+        let desired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(SplitStats::new(0));
+        let opts = SplitOptions {
+            headers: crate::RequestHeaders::new(),
+            connections: 1,
+            min_split_size: 8 * 1024 * 1024,
+            adaptive: None,
+            limiter: None,
+        };
+        let path = dir.join("s.bin");
+        let mut w = Writer::bootstrap(
+            &path,
+            &ctrl_path(&path),
+            "http://x/s.bin",
+            8 * 1024 * 1024,
+            &opts,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        let Assignment::Work { seg: s0, .. } = w.next_work(None, 0) else {
+            panic!("应领到初始段");
+        };
+        assert_eq!(w.queue.len(), 0, "单段文件派发后队列应为空");
+        // 队列为空但段 0 剩余足够多 → 走 try_steal 切出后半段并接手。
+        let Assignment::Work { seg: s1, .. } = w.next_work(None, 0) else {
+            panic!("应偷取切分出新段");
+        };
+        assert_ne!(s1, s0);
+        assert!(!w.queue.contains(&s1), "已接手的新段不得残留队列，否则会被重复领取");
+        assert!(!w.segs[s1].queued);
+        assert_eq!(w.segs[s1].holders, 1);
+        assert_eq!(w.queue.len(), 0);
+    }
+
+    /// 回归：旧实现固定 4s 段租约，慢首包 5s 的服务器上刚发出的请求会被
+    /// 反复转交、数据被丢弃，永远下不完。首块前租约必须覆盖
+    /// FIRST_BYTE_TIMEOUT（31s），超过后才由写线程兜底转交。
+    #[test]
+    fn slow_first_byte_not_reclaimed_before_first_byte_lease() {
+        let dir = tmpdir("slow-first-byte-lease");
+        let notify = Arc::new(Notify::new());
+        let fatal: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+        let desired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(SplitStats::new(0));
+        let opts = SplitOptions {
+            headers: crate::RequestHeaders::new(),
+            connections: 1,
+            min_split_size: 8 * 1024 * 1024,
+            adaptive: None,
+            limiter: None,
+        };
+        let path = dir.join("slow.bin");
+        let mut w = Writer::bootstrap(
+            &path,
+            &ctrl_path(&path),
+            "http://x/slow.bin",
+            8 * 1024 * 1024,
+            &opts,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        let Assignment::Work { seg: sid, .. } = w.next_work(None, 0) else {
+            panic!();
+        };
+        assert_eq!(w.segs[sid].lease_timeout, FIRST_BYTE_LEASE);
+        let nsegs = w.segs.len();
+        w.segs[sid].last_progress = Instant::now() - Duration::from_secs(5);
+        w.reclaim_stalled();
+        assert_eq!(w.segs.len(), nsegs, "慢首包 5s 不应被 4s 固定租约误切");
+        assert!(!w.segs[sid].done && !w.segs[sid].queued);
+
+        w.segs[sid].last_progress =
+            Instant::now() - FIRST_BYTE_LEASE - Duration::from_secs(1);
+        w.reclaim_stalled();
+        assert!(w.segs.len() > nsegs, "超过首字节租约后应兜底转交");
+    }
+
+    /// 回归：写入时按持有者学到的读空闲阈值续租；慢而活的连接（块间隔
+    /// 5s）不应再被旧固定 4s 租约切走。
+    #[test]
+    fn write_renews_lease_beyond_fixed_four_seconds() {
+        let dir = tmpdir("lease-renew");
+        let notify = Arc::new(Notify::new());
+        let fatal: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+        let desired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(SplitStats::new(0));
+        let opts = SplitOptions {
+            headers: crate::RequestHeaders::new(),
+            connections: 1,
+            min_split_size: 4 * 1024 * 1024,
+            adaptive: None,
+            limiter: None,
+        };
+        let path = dir.join("renew.bin");
+        let mut w = Writer::bootstrap(
+            &path,
+            &ctrl_path(&path),
+            "http://x/renew.bin",
+            4 * 1024 * 1024,
+            &opts,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        let Assignment::Work { seg: sid, .. } = w.next_work(None, 0) else {
+            panic!();
+        };
+        w.on_write(sid, 0, &[1u8; 1024], Duration::from_secs(12));
+        assert_eq!(w.segs[sid].lease_timeout, Duration::from_secs(12));
+        w.segs[sid].last_progress = Instant::now() - Duration::from_secs(5);
+        let nsegs = w.segs.len();
+        w.reclaim_stalled();
+        assert_eq!(w.segs.len(), nsegs, "租约应随持有者读空闲阈值放宽");
+        assert!(!w.segs[sid].done);
+    }
+
+    /// 回归：整段转交必须取消旧持有者的请求（abort token），让旧连接
+    /// 立即退出并归还协程/连接，而不是耗到读空闲超时。
+    #[test]
+    fn whole_handoff_cancels_old_holder() {
+        let dir = tmpdir("handoff-abort");
+        let notify = Arc::new(Notify::new());
+        let fatal: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+        let desired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(SplitStats::new(0));
+        let opts = SplitOptions {
+            headers: crate::RequestHeaders::new(),
+            connections: 1,
+            min_split_size: 4 * 1024 * 1024,
+            adaptive: None,
+            limiter: None,
+        };
+        let path = dir.join("abort.bin");
+        let mut w = Writer::bootstrap(
+            &path,
+            &ctrl_path(&path),
+            "http://x/abort.bin",
+            4 * 1024 * 1024,
+            &opts,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        let Assignment::Work {
+            seg: sid, abort, ..
+        } = w.next_work(None, 0)
+        else {
+            panic!();
+        };
+        assert!(!abort.is_cancelled());
+        assert!(w.handoff(sid, true, true));
+        assert!(abort.is_cancelled(), "整段转交必须取消旧持有者请求");
+        assert!(w.segs[sid].done);
     }
 
     /// 回归：续传时已完成段必须保留在段表——否则保存后的控制文件
@@ -3975,7 +4355,7 @@ mod tests {
             panic!("应能领取段");
         };
         w.segs[sid].holders = 1;
-        w.on_write(sid, 0, &vec![1u8; 512 * 1024]);
+        w.on_write(sid, 0, &vec![1u8; 512 * 1024], Duration::from_secs(5));
         let nsegs_before = w.segs.len();
         let end_before = w.segs[sid].end;
         assert!(!w.segs[sid].done, "段应处于未完成（停滞）状态");
@@ -4149,5 +4529,289 @@ mod tests {
             assert!(range.starts_with("bytes="), "段请求必须带区间: {range}");
             assert_ne!(range, "bytes=0-1", "调用方下发的 Range 覆盖了分段区间");
         }
+    }
+
+    fn adaptive_default_opts(connections: usize, min_split: u64) -> SplitOptions {
+        SplitOptions {
+            headers: crate::RequestHeaders::new(),
+            connections,
+            min_split_size: min_split,
+            adaptive: Some(crate::AdaptiveConfig {
+                initial_connections: connections,
+                max_connections: connections,
+                min_connections: 1,
+                ..Default::default()
+            }),
+            limiter: None,
+        }
+    }
+
+    /// 回归：自适应起步按配置并发铺满（每段至少 512KiB），不再按 4MiB
+    /// 的 min-split-size 只切 2 段、靠 1s 调度慢慢爬坡；但小文件（<512KiB）
+    /// 仍保持单段，不拆成碎 Range 请求。
+    #[test]
+    fn adaptive_initial_segments_fill_configured_concurrency() {
+        let dir = tmpdir("adaptive-init");
+        let notify = Arc::new(Notify::new());
+        let fatal: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+        let desired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(SplitStats::new(0));
+        let opts_big = adaptive_default_opts(16, 4 * 1024 * 1024);
+        let big = dir.join("big.bin");
+        let w = Writer::bootstrap(
+            &big,
+            &ctrl_path(&big),
+            "http://x/big.bin",
+            8 * 1024 * 1024,
+            &opts_big,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        assert_eq!(w.segs.len(), 16, "8MiB 应按 16 并发起步");
+        assert_eq!(w.spawn_count(), 16);
+
+        let small = dir.join("small.bin");
+        let w = Writer::bootstrap(
+            &small,
+            &ctrl_path(&small),
+            "http://x/small.bin",
+            256 * 1024,
+            &opts_big,
+            &stats,
+            &notify,
+            &fatal,
+            &desired,
+        )
+        .unwrap();
+        assert_eq!(w.segs.len(), 1, "256KiB 小文件不应拆碎");
+        assert_eq!(w.spawn_count(), 1);
+    }
+
+    /// 回归：服务器首字节超过旧 4s 固定租约（这里 4.2s）时，不能反复转交
+    /// 刚发出的请求（旧实现活锁永不下完）；动态首字节租约应让它正常完成。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_first_byte_over_old_lease_completes() {
+        let data = Arc::new(sample(1024 * 1024));
+        let total = data.len();
+        let app = {
+            let data = data.clone();
+            axum::Router::new().route(
+                "/file.bin",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let data = data.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(4200)).await;
+                        let range = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        let (from, to) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|r| r.split_once('-'))
+                            .map(|(f, t)| {
+                                (
+                                    f.parse::<usize>().unwrap_or(0),
+                                    t.parse::<usize>().unwrap_or(total - 1),
+                                )
+                            })
+                            .unwrap_or((0, total - 1));
+                        let body = data[from..=to].to_vec();
+                        let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        resp.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_str(&format!("bytes {from}-{to}/{total}")).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tmpdir("slow-first-byte");
+        let path = dir.join("out.bin");
+        let started = Instant::now();
+        let done = tokio::time::timeout(
+            Duration::from_secs(12),
+            download_split(
+                &crate::build_client(),
+                &format!("http://{addr}/file.bin"),
+                &path,
+                total as u64,
+                &opts(4, 512 * 1024),
+                &CancellationToken::new(),
+                SplitStats::new(0),
+            ),
+        )
+        .await
+        .expect("慢首包服务器上任务卡死（租约活锁）")
+        .unwrap();
+        assert_eq!(done.total_len, total as u64);
+        assert_file(&path, &data);
+        assert!(started.elapsed() >= Duration::from_secs(4));
+    }
+
+    /// 回归：长连接反复中途断开但每次都已有字节落盘（8 次 > 旧失败预算 4），
+    /// 应视为瞬态立即从水位续传（不耗失败预算、不退避），最终完整下完。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeated_midstream_disconnects_with_progress_complete() {
+        let data = Arc::new(sample(1024 * 1024));
+        let total = data.len();
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let data = data.clone();
+            let aborts = aborts.clone();
+            let reqs = reqs.clone();
+            axum::Router::new().route(
+                "/file.bin",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let data = data.clone();
+                    let aborts = aborts.clone();
+                    let reqs = reqs.clone();
+                    async move {
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        let range = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        let (from, to) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|r| r.split_once('-'))
+                            .map(|(f, t)| {
+                                (
+                                    f.parse::<usize>().unwrap_or(0),
+                                    t.parse::<usize>().unwrap_or(total - 1),
+                                )
+                            })
+                            .unwrap_or((0, total - 1));
+                        let to = to.min(total - 1);
+                        let n = aborts.fetch_add(1, Ordering::SeqCst);
+                        let body = if n < 8 {
+                            let idx = n;
+                            let data2 = data.clone();
+                            let stream = futures_util::stream::unfold(0u32, move |i| {
+                                let data = data2.clone();
+                                async move {
+                                    match i {
+                                        0 | 1 => {
+                                            let off = from + i as usize * 16 * 1024;
+                                            if off > to {
+                                                return None;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                            let end = (off + 16 * 1024).min(to + 1);
+                                            let chunk = Bytes::copy_from_slice(&data[off..end]);
+                                            Some((Ok::<Bytes, std::io::Error>(chunk), i + 1))
+                                        }
+                                        2 => {
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                            Some((
+                                                Err(std::io::Error::new(
+                                                    std::io::ErrorKind::ConnectionReset,
+                                                    "injected reset",
+                                                )),
+                                                i + 1,
+                                            ))
+                                        }
+                                        _ => {
+                                            let _ = idx;
+                                            None
+                                        }
+                                    }
+                                }
+                            });
+                            axum::body::Body::from_stream(stream)
+                        } else {
+                            axum::body::Body::from(data[from..=to].to_vec())
+                        };
+                        let mut resp = axum::response::Response::new(body);
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        resp.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_str(&format!("bytes {from}-{to}/{total}")).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tmpdir("midstream-progress");
+        let path = dir.join("out.bin");
+        let started = Instant::now();
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            download_split(
+                &crate::build_client(),
+                &format!("http://{addr}/file.bin"),
+                &path,
+                total as u64,
+                &opts(1, 1024 * 1024),
+                &CancellationToken::new(),
+                SplitStats::new(0),
+            ),
+        )
+        .await
+        .expect("有进展的中途断流不应耗尽失败预算卡死")
+        .unwrap();
+        assert_eq!(done.total_len, total as u64);
+        assert_file(&path, &data);
+        assert!(reqs.load(Ordering::SeqCst) >= 9, "应经历多次断流续传");
+        assert!(started.elapsed() < Duration::from_secs(4), "有进展应免退避快速续传");
+    }
+
+    /// 回归：403/404 等非瞬态状态重试也不会变——应立即致命失败让上层
+    /// 切换镜像/换源，而不是原地退避重试 4 次耗 3.5 秒。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_404_fails_fast_without_retry() {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let reqs = reqs.clone();
+            axum::Router::new().route(
+                "/file.bin",
+                axum::routing::get(move || {
+                    let reqs = reqs.clone();
+                    async move {
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tmpdir("http-404-fast");
+        let path = dir.join("out.bin");
+        let started = Instant::now();
+        let err = download_split(
+            &crate::build_client(),
+            &format!("http://{addr}/file.bin"),
+            &path,
+            2 * 1024 * 1024,
+            &opts(2, 1024 * 1024),
+            &CancellationToken::new(),
+            SplitStats::new(0),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HttpError::Http(404)), "got {err:?}");
+        assert!(
+            reqs.load(Ordering::SeqCst) <= 2,
+            "404 不应重试，实际请求 {} 次",
+            reqs.load(Ordering::SeqCst)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "应快速失败");
     }
 }
