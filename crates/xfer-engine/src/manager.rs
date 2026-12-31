@@ -128,6 +128,11 @@ fn now_millis() -> u64 {
 /// 任务优先度上限（与前端输入框一致；0 = 普通任务）。
 const MAX_TASK_PRIORITY: u64 = 999;
 
+/// GitHub 路由探测超时：直连优先，3 秒内无法建立可用连接就转代理/镜像，
+/// 避免在 GitHub 受限网络里卡在长连接超时上。
+const GITHUB_DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const GITHUB_PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// 归一镜像站点：允许用户输入 `https://host/` 这种带协议/斜杠的形式。
 fn normalize_mirror_host(raw: &str) -> String {
     let mut s = raw.trim();
@@ -161,12 +166,51 @@ fn parse_github_mirror_hosts(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 判断 URL 是否 GitHub 资源（与桌面端 shared/utils/github-mirror.js 同口径）。
+/// 判断主机名是否为 GitHub 官方域名（做精确域名/后缀匹配，避免
+/// `evilgithub.com`、`github.com.example.com` 这类地址被误判为 GitHub）。
+fn is_github_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "raw.githubusercontent.com"
+        || host == "github.io"
+        || host.ends_with(".github.io")
+}
+
+/// 判断 URL 是否 GitHub 原始资源（与桌面端 shared/utils/github-mirror.js 同口径）。
+///
+/// 注意不能对整条 URL 做子串匹配：镜像地址形如
+/// `https://gh-proxy.com/https://github.com/...`，整串里也包含 `github.com`，
+/// 只有解析 host 才能区分原始 GitHub 地址与镜像地址。
 fn is_github_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("github.com")
-        || lower.contains("raw.githubusercontent.com")
-        || lower.contains("github.io")
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(is_github_host))
+        .unwrap_or(false)
+}
+
+/// 判断 URL 是否是由 GitHub 地址转换出的镜像地址（用于镜像兜底时选择访问路径）。
+fn is_github_mirror_url(url: &str, mirrors: &[String]) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if is_github_host(&host) {
+        return false;
+    }
+    let host_matches_config = mirrors.iter().any(|mirror| {
+        let normalized = normalize_mirror_host(mirror).to_ascii_lowercase();
+        let mirror_host = normalized.split('/').next().unwrap_or("");
+        !mirror_host.is_empty() && host == mirror_host
+    });
+    if host_matches_config {
+        return true;
+    }
+    // 兼容恢复的旧会话里已经展开过、但当前镜像配置已变化的地址。
+    let path = parsed.path().to_ascii_lowercase();
+    path.starts_with("/https://github.com/")
+        || path.starts_with("/https://raw.githubusercontent.com/")
+        || (path.starts_with("/https://") && path.contains(".github.io/"))
 }
 
 /// 将 GitHub URL 重写为镜像 URL（与桌面端转换规则保持一致）。
@@ -203,13 +247,14 @@ fn convert_to_github_mirror_url(url: &str, mirror: &str) -> String {
     url.to_string()
 }
 
-/// 展开单条 URI：GitHub 资源先列出镜像地址（按用户配置顺序），末尾保留原始
-/// 地址兜底；非 GitHub 地址原样返回。
+/// 展开单条 URI：GitHub 资源始终把原始地址排在首位（由下载驱动按
+/// 「直连 → 代理 → 镜像」选择访问路径），镜像地址仅作为原始地址不可达
+/// 时的兜底；非 GitHub 地址原样返回。
 fn expand_github_mirror_urls(url: &str, use_mirror: bool, mirrors: &[String]) -> Vec<String> {
     if !is_github_url(url) {
         return vec![url.to_string()];
     }
-    let mut urls: Vec<String> = Vec::new();
+    let mut urls = vec![url.to_string()];
     if use_mirror {
         for mirror in mirrors {
             let converted = convert_to_github_mirror_url(url, mirror);
@@ -218,10 +263,24 @@ fn expand_github_mirror_urls(url: &str, use_mirror: bool, mirrors: &[String]) ->
             }
         }
     }
-    if !urls.iter().any(|u| u == url) {
-        urls.push(url.to_string());
-    }
     urls
+}
+
+/// 尝试顺序：原始 GitHub 地址优先于镜像地址（修复旧版会话里镜像排在前面的
+/// 持久化列表），其余非 GitHub 地址保持原相对顺序。返回的是索引，保证
+/// `uri_idx` 与任务 URI 状态列表仍一一对应。
+fn ordered_uri_indices(uris: &[String], mirrors: &[String]) -> Vec<usize> {
+    let mut direct = Vec::new();
+    let mut fallback = Vec::new();
+    for (idx, uri) in uris.iter().enumerate() {
+        if is_github_url(uri) || !is_github_mirror_url(uri, mirrors) {
+            direct.push(idx);
+        } else {
+            fallback.push(idx);
+        }
+    }
+    direct.extend(fallback);
+    direct
 }
 
 /// GitHub 镜像展开后给多源任务补默认并发参数（等价旧桌面端在收尾前套用的
@@ -1011,6 +1070,10 @@ pub struct TaskManager {
     /// 签名。任务级 `all-proxy` / `allProxy` 覆盖全局代理时使用；未设置任务级
     /// 代理的任务直接复用 `client`，不会在这里留下缓存项。
     task_clients: Mutex<HashMap<String, reqwest::Client>>,
+    /// 强制直连客户端缓存（忽略用户代理与环境变量代理），key = `user-agent`。
+    /// 用于 GitHub 路由探测：先确认本机网络能否直接访问 GitHub，再决定是否
+    /// 走用户代理或镜像，不能复用带代理的 `client`。
+    direct_clients: Mutex<HashMap<String, reqwest::Client>>,
     /// 客户端**重建进行中**的标志（`true` = 后台正在构建）。
     ///
     /// 任务驱动开跑前会等它就绪：引擎启动时由 CLI 注入 `all-proxy` /
@@ -1083,6 +1146,7 @@ impl TaskManager {
             client: std::sync::RwLock::new(xfer_http::build_client()),
             client_sig: Mutex::new(None),
             task_clients: Mutex::new(HashMap::new()),
+            direct_clients: Mutex::new(HashMap::new()),
             client_busy: tokio::sync::watch::channel(false).0,
             session_hash: std::sync::atomic::AtomicU64::new(0),
             session_save_lock: Mutex::new(()),
@@ -1257,6 +1321,201 @@ impl TaskManager {
             .insert(key, client.clone());
         tracing::info!(proxy = %proxy, "已按任务级 all-proxy 构建 HTTP 客户端");
         client
+    }
+
+    /// 任务实际生效的代理配置：任务级 `all-proxy`/`allProxy` 优先于全局。
+    fn effective_proxy(&self, task: &Task) -> Option<String> {
+        {
+            let t = task.options.lock().unwrap();
+            if let Some(proxy) = t
+                .get("all-proxy")
+                .or_else(|| t.get("allProxy"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(proxy);
+            }
+        }
+        let g = self.inner.lock().unwrap();
+        g.global_options
+            .get("all-proxy")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 任务生效的 user-agent（任务级覆盖全局）。
+    fn task_user_agent(&self, task: &Task) -> Option<String> {
+        {
+            let t = task.options.lock().unwrap();
+            if let Some(ua) = t
+                .get("user-agent")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ua);
+            }
+        }
+        let g = self.inner.lock().unwrap();
+        g.global_options
+            .get("user-agent")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 强制直连客户端（忽略 `all-proxy` 与环境变量代理），按 UA 缓存。
+    async fn direct_http_client(&self, task: &Task) -> reqwest::Client {
+        let ua = self.task_user_agent(task);
+        let key = ua.clone().unwrap_or_default();
+        if let Some(client) = self.direct_clients.lock().unwrap().get(&key).cloned() {
+            return client;
+        }
+        let ua_for_build = ua.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            xfer_http::build_direct_client_with(ua_for_build.as_deref())
+        })
+        .await;
+        let client = match built {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(error = %err, "构建直连 HTTP 客户端任务异常，改为同步构建");
+                xfer_http::build_direct_client_with(ua.as_deref())
+            }
+        };
+        self.direct_clients
+            .lock()
+            .unwrap()
+            .insert(key, client.clone());
+        client
+    }
+
+    /// 为一条 URI 选择候选 HTTP 客户端（按「直连 → 代理」顺序探测）。
+    ///
+    /// - GitHub 原始地址 / 镜像地址：先探测强制直连客户端，直连可达就用直连；
+    ///   直连不可达且用户配置了代理，再探测代理客户端；二者都不可达返回空列表，
+    ///   由调用方继续尝试下一个 URI（通常是下一个镜像）。
+    /// - 普通非 GitHub 地址：保持原有行为，直接使用任务配置的标准客户端，不做探测。
+    async fn route_clients_for_uri(
+        &self,
+        task: &Task,
+        uri: &str,
+        headers: &xfer_http::RequestHeaders,
+        cancel: &CancellationToken,
+        mirrors: &[String],
+    ) -> Result<Vec<(reqwest::Client, &'static str)>, TaskFailure> {
+        let is_github_original = is_github_url(uri);
+        let is_github_mirror = !is_github_original && is_github_mirror_url(uri, mirrors);
+        if !is_github_original && !is_github_mirror {
+            let client = self.task_http_client(task).await;
+            return Ok(vec![(client, "default")]);
+        }
+
+        let has_proxy = self.effective_proxy(task).is_some();
+        let direct_client = self.direct_http_client(task).await;
+
+        // 代理探测与直连探测并发启动：直连可达时立即丢弃代理探测，保持直连
+        // 最高优先级；直连不可达时代理结果大多已经返回，不用再串联等待。
+        let proxy_probe = if has_proxy {
+            let proxy_client = self.task_http_client(task).await;
+            let pc = proxy_client.clone();
+            let uri_owned = uri.to_string();
+            let headers_owned = headers.clone();
+            let cancel_owned = cancel.clone();
+            Some((
+                proxy_client,
+                tokio::spawn(async move {
+                    probe_route_client(
+                        &pc,
+                        &uri_owned,
+                        &headers_owned,
+                        &cancel_owned,
+                        GITHUB_PROXY_PROBE_TIMEOUT,
+                    )
+                    .await
+                }),
+            ))
+        } else {
+            None
+        };
+
+        match probe_route_client(
+            &direct_client,
+            uri,
+            headers,
+            cancel,
+            GITHUB_DIRECT_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(true) => {
+                let mut clients = vec![(direct_client, "direct")];
+                if let Some((proxy_client, handle)) = proxy_probe {
+                    handle.abort();
+                    // 直连探测成功仍保留代理作为下载期兜底：若直连在真实下载
+                    // 阶段失效（瞬态断流等），会先尝试代理再退到镜像。
+                    clients.push((proxy_client, "proxy"));
+                }
+                tracing::info!(
+                    gid = %task.gid,
+                    uri = %uri,
+                    route = "direct",
+                    "GitHub 直连可达，优先直接连接"
+                );
+                return Ok(clients);
+            }
+            Err(()) => {
+                if let Some((_, handle)) = proxy_probe {
+                    handle.abort();
+                }
+                return Err(TaskFailure::Http(xfer_http::HttpError::Cancelled));
+            }
+            Ok(false) => {
+                tracing::info!(
+                    gid = %task.gid,
+                    uri = %uri,
+                    "GitHub 直连不可达或超时"
+                );
+            }
+        }
+
+        if let Some((proxy_client, handle)) = proxy_probe {
+            match handle.await {
+                Ok(Ok(true)) => {
+                    tracing::info!(
+                        gid = %task.gid,
+                        uri = %uri,
+                        route = "proxy",
+                        "GitHub 直连不可达，但代理可直连，使用代理下载"
+                    );
+                    return Ok(vec![(proxy_client, "proxy")]);
+                }
+                Ok(Err(())) => {
+                    return Err(TaskFailure::Http(xfer_http::HttpError::Cancelled));
+                }
+                Ok(Ok(false)) => {
+                    tracing::warn!(
+                        gid = %task.gid,
+                        uri = %uri,
+                        "GitHub 代理同样不可达"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        gid = %task.gid,
+                        uri = %uri,
+                        error = %err,
+                        "GitHub 代理探测任务异常"
+                    );
+                }
+            }
+        }
+
+        tracing::warn!(
+            gid = %task.gid,
+            uri = %uri,
+            is_mirror = is_github_mirror,
+            "GitHub 直连与代理均不可达，尝试镜像兜底"
+        );
+        Ok(Vec::new())
     }
 
     /// 启动调度器循环（须在 tokio runtime 内调用，幂等性由调用方保证）。
@@ -2308,8 +2567,9 @@ impl TaskManager {
         if let Some(m) = uris.iter().find(|u| u.trim().starts_with("magnet:")) {
             return self.add_magnet(m, options, position);
         }
-        // GitHub 镜像：引擎侧展开为「镜像地址 + 原始地址兜底」多源任务，
-        // 并把并发参数补到多源默认值（等价旧应用端在添加前的改写）。
+        // GitHub 镜像：引擎侧展开为「原始地址 + 镜像兜底」多源任务，运行时
+        // 再按直连 → 代理 → 镜像选择实际路径；镜像启用时仍补齐多源并发默认值
+        // （等价旧应用端在添加前的改写）。
         let (uris, mirror_expanded) = self.expand_github_mirror_uris(uris);
         let opts = options.as_object().cloned().unwrap_or_default();
         let dir = match opts.get("dir").and_then(Value::as_str) {
@@ -3643,7 +3903,7 @@ impl TaskManager {
         (use_mirror, mirrors)
     }
 
-    /// 把 URI 列表中的 GitHub 地址展开为「镜像地址 + 原始地址兜底」。
+    /// 把 URI 列表中的 GitHub 地址展开为「原始地址 + 镜像兜底」，原始地址始终在首位。
     /// 返回 (展开结果, 是否发生了多源展开)。
     fn expand_github_mirror_uris(&self, uris: Vec<String>) -> (Vec<String>, bool) {
         let (use_mirror, mirrors) = self.github_mirror_settings();
@@ -7525,7 +7785,33 @@ fn is_transient_playlist_failure(f: &TaskFailure) -> bool {
     matches!(f, TaskFailure::Http(HttpError::Http(code)) if matches!(*code, 401 | 403 | 408 | 410 | 425 | 429))
 }
 
-/// 依次尝试 URI 列表（镜像故障转移），全部失败返回最后一个错误。
+/// 用一次 Range 0-0 探测客户端到目标地址是否可用。
+/// 返回 `Ok(true)` 可达、`Ok(false)` 不可达/超时/HTTP 错误、`Err(())` 被取消。
+async fn probe_route_client(
+    client: &reqwest::Client,
+    uri: &str,
+    headers: &xfer_http::RequestHeaders,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<bool, ()> {
+    if cancel.is_cancelled() {
+        return Err(());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(()),
+        res = tokio::time::timeout(timeout, xfer_http::probe_with(client, uri, cancel, headers)) => {
+            match res {
+                Ok(Ok(_)) => Ok(true),
+                Ok(Err(xfer_http::HttpError::Cancelled)) => Err(()),
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
+/// 依次尝试 URI 列表（GitHub 资源按「直连 → 代理 → 镜像兜底」路由，其余地址
+/// 按原 URL 兜底），全部失败返回最后一个错误。
 /// 瞬态失败先在同 URI 上重试（断点续传式），避免单次网络抖动
 /// 直接打失败整个任务。
 ///
@@ -7548,46 +7834,60 @@ async fn drive_download(
     // URI 列表快照：驱动期间 changeUri 可能并发更新（仅 waiting/paused
     // 可改，active 驱动中读取的是启动时列表），克隆避免跨 await 持锁
     let uris_snapshot = task.uris.lock().unwrap().clone();
-    for (idx, uri) in uris_snapshot.iter().enumerate() {
-        let mut attempt = 1u32;
-        loop {
-            let progress_before = task.completed_live();
-            // 任务级 all-proxy 覆盖全局；未设置时复用全局 client
-            let http_client = mgr.task_http_client(task).await;
-            match try_uri(mgr, &http_client, task, uri, idx, cancel).await {
-                Ok(()) => return Ok(()),
-                Err(f) if f.is_cancelled() => return Err(f),
-                Err(TaskFailure::Http(xfer_http::HttpError::Io(e)))
-                    if !path_reset_done && task.completed_live() == progress_before =>
-                {
-                    path_reset_done = true;
-                    reset_task_path(mgr, task);
-                    tracing::warn!(
-                        gid = %task.gid, uri = idx, error = %e,
-                        "本地写入路径失效，重置任务路径后重试"
-                    );
-                    continue;
-                }
-                Err(f) => {
-                    if is_transient_failure(&f) && attempt < URI_TRANSIENT_ATTEMPTS {
-                        attempt += 1;
+    let (_, github_mirrors) = mgr.github_mirror_settings();
+    let uri_indices = ordered_uri_indices(&uris_snapshot, &github_mirrors);
+    for idx in uri_indices {
+        let uri = &uris_snapshot[idx];
+        let headers = mgr.task_headers(task);
+        let route_clients = mgr
+            .route_clients_for_uri(task, uri, &headers, cancel, &github_mirrors)
+            .await?;
+        if route_clients.is_empty() {
+            // GitHub 直连与代理探测均不可达：继续尝试下一个 URI（镜像兜底）
+            last_err = Some(TaskFailure::Http(xfer_http::HttpError::Connect(
+                "GitHub 直连与代理均不可达".into(),
+            )));
+            continue;
+        }
+        for (http_client, _route) in route_clients {
+            let mut attempt = 1u32;
+            loop {
+                let progress_before = task.completed_live();
+                match try_uri(mgr, &http_client, task, uri, idx, cancel).await {
+                    Ok(()) => return Ok(()),
+                    Err(f) if f.is_cancelled() => return Err(f),
+                    Err(TaskFailure::Http(xfer_http::HttpError::Io(e)))
+                        if !path_reset_done && task.completed_live() == progress_before =>
+                    {
+                        path_reset_done = true;
+                        reset_task_path(mgr, task);
                         tracing::warn!(
-                            gid = %task.gid, uri = idx, attempt,
-                            error = %f, "瞬态失败，同 URI 断点续传重试"
+                            gid = %task.gid, uri = idx, error = %e,
+                            "本地写入路径失效，重置任务路径后重试"
                         );
-                        let backoff = match attempt {
-                            2 => Duration::from_secs(1),
-                            _ => Duration::from_secs(3),
-                        };
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = cancel.cancelled() => return Err(f),
-                        }
                         continue;
                     }
-                    tracing::warn!(gid = %task.gid, uri = idx, error = %f, "URI 下载失败，切换下一个");
-                    last_err = Some(f);
-                    break;
+                    Err(f) => {
+                        if is_transient_failure(&f) && attempt < URI_TRANSIENT_ATTEMPTS {
+                            attempt += 1;
+                            tracing::warn!(
+                                gid = %task.gid, uri = idx, attempt,
+                                error = %f, "瞬态失败，同 URI 断点续传重试"
+                            );
+                            let backoff = match attempt {
+                                2 => Duration::from_secs(1),
+                                _ => Duration::from_secs(3),
+                            };
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                _ = cancel.cancelled() => return Err(f),
+                            }
+                            continue;
+                        }
+                        tracing::warn!(gid = %task.gid, uri = idx, error = %f, "URI 下载失败，切换下一个");
+                        last_err = Some(f);
+                        break;
+                    }
                 }
             }
         }
@@ -7965,62 +8265,75 @@ async fn drive_playlist(
 ) -> Result<(), TaskFailure> {
     // 同上：HLS 是最容易撞上重建窗口的（清单只有一个，且会话恢复时会立刻重下）
     mgr.wait_client_ready().await;
-    let task_client = mgr.task_http_client(task).await;
     let uris_snapshot = task.uris.lock().unwrap().clone();
+    let (_, github_mirrors) = mgr.github_mirror_settings();
+    let uri_indices = ordered_uri_indices(&uris_snapshot, &github_mirrors);
     let mut last_err: Option<TaskFailure> = None;
-    for (idx, uri) in uris_snapshot.iter().enumerate() {
-        let mut attempt = 1u32;
-        loop {
-            let headers = mgr.task_headers(task);
-            // 任务级 all-proxy 覆盖全局；未设置时复用全局 client
-            let client = task_client.clone();
-            // allow_http_fallback=false：地址扩展名已声明自己是清单，
-            // 内容却不是——报错比悄悄存下一个错误页更诚实
-            match mgr
-                .try_playlist(task, &client, uri, idx, cancel, &headers)
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(f) if f.is_cancelled() => return Err(f),
-                // 地址"像清单"但内容不是：**能退就退**。
-                //
-                // 判据是"像"而不是"是"，所以必然有误判（`.m3u` 的纯音频列表、
-                // `?format=hls` 其实是直链的中转地址……）。这些地址以前是会正常
-                // 下载的，不能因为这一版放宽了识别就变成失败。
-                //
-                // 唯一的例外是**路径确实以 `.m3u8` 结尾**：那种地址返回非清单内容
-                // 基本就是登录页 / 报错页 / 反爬拦截页，把那一页存成"视频"才是真的
-                // 坑人（用户拿到一个几百字节的 .ts），宁可失败并说清楚。
-                Err(TaskFailure::Http(xfer_http::HttpError::NotPlaylist))
-                    if !xfer_http::path_of(uri)
-                        .to_ascii_lowercase()
-                        .ends_with(".m3u8") =>
+    for idx in uri_indices {
+        let uri = &uris_snapshot[idx];
+        let headers = mgr.task_headers(task);
+        let route_clients = mgr
+            .route_clients_for_uri(task, uri, &headers, cancel, &github_mirrors)
+            .await?;
+        if route_clients.is_empty() {
+            last_err = Some(TaskFailure::Http(xfer_http::HttpError::Connect(
+                "GitHub 直连与代理均不可达".into(),
+            )));
+            continue;
+        }
+        for (client, _route) in route_clients {
+            let mut attempt = 1u32;
+            loop {
+                // allow_http_fallback=false：地址扩展名已声明自己是清单，
+                // 内容却不是——报错比悄悄存下一个错误页更诚实
+                match mgr
+                    .try_playlist(task, &client, uri, idx, cancel, &headers)
+                    .await
                 {
-                    tracing::info!(
-                        gid = %task.gid, uri = idx,
-                        "地址像清单但内容不是，回退按普通文件下载"
-                    );
-                    return try_uri(mgr, &task_client, task, uri, idx, cancel).await;
-                }
-                Err(f) => {
-                    if is_transient_playlist_failure(&f) && attempt < PLAYLIST_TRANSIENT_ATTEMPTS {
-                        attempt += 1;
-                        let backoff = playlist_retry_backoff(attempt);
-                        tracing::warn!(
-                            gid = %task.gid, uri = idx, attempt,
-                            backoff_s = backoff.as_secs(),
-                            error = %f,
-                            "播放列表瞬态失败，重取清单后断点续传重试"
+                    Ok(()) => return Ok(()),
+                    Err(f) if f.is_cancelled() => return Err(f),
+                    // 地址"像清单"但内容不是：**能退就退**。
+                    //
+                    // 判据是"像"而不是"是"，所以必然有误判（`.m3u` 的纯音频列表、
+                    // `?format=hls` 其实是直链的中转地址……）。这些地址以前是会正常
+                    // 下载的，不能因为这一版放宽了识别就变成失败。
+                    //
+                    // 唯一的例外是**路径确实以 `.m3u8` 结尾**：那种地址返回非清单内容
+                    // 基本就是登录页 / 报错页 / 反爬拦截页，把那一页存成"视频"才是真的
+                    // 坑人（用户拿到一个几百字节的 .ts），宁可失败并说清楚。
+                    Err(TaskFailure::Http(xfer_http::HttpError::NotPlaylist))
+                        if !xfer_http::path_of(uri)
+                            .to_ascii_lowercase()
+                            .ends_with(".m3u8") =>
+                    {
+                        tracing::info!(
+                            gid = %task.gid, uri = idx,
+                            "地址像清单但内容不是，回退按普通文件下载"
                         );
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = cancel.cancelled() => return Err(f),
-                        }
-                        continue;
+                        return try_uri(mgr, &client, task, uri, idx, cancel).await;
                     }
-                    tracing::warn!(gid = %task.gid, uri = idx, error = %f, "播放列表下载失败，切换下一个");
-                    last_err = Some(f);
-                    break;
+                    Err(f) => {
+                        if is_transient_playlist_failure(&f)
+                            && attempt < PLAYLIST_TRANSIENT_ATTEMPTS
+                        {
+                            attempt += 1;
+                            let backoff = playlist_retry_backoff(attempt);
+                            tracing::warn!(
+                                gid = %task.gid, uri = idx, attempt,
+                                backoff_s = backoff.as_secs(),
+                                error = %f,
+                                "播放列表瞬态失败，重取清单后断点续传重试"
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                _ = cancel.cancelled() => return Err(f),
+                            }
+                            continue;
+                        }
+                        tracing::warn!(gid = %task.gid, uri = idx, error = %f, "播放列表下载失败，切换下一个");
+                        last_err = Some(f);
+                        break;
+                    }
                 }
             }
         }
@@ -8539,6 +8852,71 @@ mod tests {
     #[test]
     fn normalize_dir_keeps_absolute() {
         assert_eq!(normalize_dir("/tmp/a/b"), PathBuf::from("/tmp/a/b"));
+    }
+
+    #[test]
+    fn github_url_detection_matches_record_origin_not_whole_string() {
+        assert!(is_github_url("https://github.com/MochengCK/Lerxu"));
+        assert!(is_github_url(
+            "https://raw.githubusercontent.com/MochengCK/Lerxu/main/README.md"
+        ));
+        assert!(is_github_url("https://mochengck.github.io/Lerxu/"));
+        assert!(!is_github_url("https://evilgithub.com/MochengCK/Lerxu"));
+        assert!(!is_github_url("https://github.com.evil.com/a"));
+        assert!(!is_github_url(
+            "https://gh-proxy.com/https://github.com/MochengCK/Lerxu/archive.zip"
+        ));
+    }
+
+    #[test]
+    fn github_mirror_expansion_keeps_original_first_and_dedupes() {
+        let mirrors = vec![
+            "gh-proxy.com".to_string(),
+            "https://gh-proxy.com/".to_string(),
+            "ghfast.top".to_string(),
+        ];
+        let original = "https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin";
+        let urls = expand_github_mirror_urls(original, true, &mirrors);
+        assert_eq!(urls[0], original);
+        assert_eq!(
+            urls,
+            vec![
+                original.to_string(),
+                "https://gh-proxy.com/https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin".to_string(),
+                "https://ghfast.top/https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin".to_string(),
+            ]
+        );
+        // 未启用镜像：只返回原始 GitHub 地址
+        assert_eq!(expand_github_mirror_urls(original, false, &mirrors), vec![original]);
+        // 非 GitHub 地址不展开
+        let other = "https://example.com/file.bin";
+        assert_eq!(expand_github_mirror_urls(other, true, &mirrors), vec![other]);
+    }
+
+    #[test]
+    fn ordered_uri_indices_promotes_direct_github_uri_over_legacy_mirrors() {
+        let mirrors = vec!["gh-proxy.com".to_string(), "ghfast.top".to_string()];
+        let original = "https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin".to_string();
+        let mirror1 = "https://gh-proxy.com/https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin".to_string();
+        let mirror2 = "https://ghfast.top/https://github.com/MochengCK/Lerxu/releases/download/v1/a.bin".to_string();
+        // 旧会话里镜像展开在前，驱动时也必须先试原始地址
+        assert_eq!(
+            ordered_uri_indices(&[mirror1.clone(), mirror2.clone(), original], &mirrors),
+            vec![2, 0, 1]
+        );
+        // 普通多 URI 保持原顺序
+        assert_eq!(
+            ordered_uri_indices(
+                &["https://example.com/a".to_string(), "https://example.com/b".to_string()],
+                &mirrors
+            ),
+            vec![0, 1]
+        );
+        assert!(is_github_mirror_url(&mirror1, &mirrors));
+        assert!(!is_github_mirror_url(
+            "https://example.com/a",
+            &mirrors
+        ));
     }
 
     #[test]

@@ -60,6 +60,22 @@ pub fn build_client_with(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> reqwest::Client {
+    build_client_inner(user_agent, proxy, no_proxy, false)
+}
+
+/// 构建**强制直连**客户端：忽略 `all-proxy`，同时关闭 reqwest 对
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 等环境变量代理的自动读取。
+/// 用于 GitHub 路由探测和镜像兜底时确认本机网络能否直连目标。
+pub fn build_direct_client_with(user_agent: Option<&str>) -> reqwest::Client {
+    build_client_inner(user_agent, None, None, true)
+}
+
+fn build_client_inner(
+    user_agent: Option<&str>,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    force_direct: bool,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent(user_agent
             .filter(|s| !s.trim().is_empty())
@@ -74,6 +90,9 @@ pub fn build_client_with(
         // 调用方下发的 Referer 会原样带到每一跳。
         .referer(false)
         .tcp_nodelay(true);
+    if force_direct {
+        builder = builder.no_proxy();
+    }
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
         if let Ok(mut pr) = reqwest::Proxy::all(p) {
             // 直连例外（no-proxy）：此前该选项只被存储从未生效，代理环境里
