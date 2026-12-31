@@ -91,26 +91,32 @@ const KRPC_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// 旧实现是一条条串行问：一轮 8 个节点里只要有几个不可达，就要排队等
 /// 各自的 KRPC 超时（8 × 3s = 24s）。冷启动阶段（路由表刚建、节点质量差）
 /// 几乎全耗在这上面，表现为「磁力任务转很久才出第一个 peer」。
-const GET_PEERS_ALPHA: usize = 8;
+const GET_PEERS_ALPHA: usize = 12;
 /// get_peers 的迭代候选池大小。
 ///
 /// 必须大于 K：旧实现每轮把候选截到 K=8，一轮问完就再没有更近的候选，
 /// 迭代形同虚设 —— 冷门种子（每轮都问不到 peer）只能干等。
-const GET_PEERS_CANDIDATES: usize = 32;
+const GET_PEERS_CANDIDATES: usize = 128;
 /// 单次 get_peers 的时间预算（超过就带着已有结果返回，下一轮调度接着查）。
-const GET_PEERS_BUDGET: Duration = Duration::from_secs(8);
+const GET_PEERS_BUDGET: Duration = Duration::from_secs(12);
 /// 已经拿到 peer 之后**额外**再查多久。
 ///
 /// 只在「还没任何 peer」时用满 `GET_PEERS_BUDGET`：一旦手里有地址，多查的
 /// 收益就变成了延迟 —— 调用方要等整个 get_peers 返回才会开始拨号。冷门
 /// 种子恰恰最在意「第一个 peer 多快到手」，所以拿到后就只再给一轮多的时间
 /// 继续凑，而不是死等 8s。
-const GET_PEERS_POST_HIT_BUDGET: Duration = Duration::from_secs(2);
+const GET_PEERS_POST_HIT_BUDGET: Duration = Duration::from_secs(4);
 /// 迭代轮数上限（防病态网络下的无限翻找）。
-const GET_PEERS_MAX_ROUNDS: usize = 8;
+const GET_PEERS_MAX_ROUNDS: usize = 16;
 /// 凑够这么多 peer 就提前收工：热门种子一个节点就回几十个，没必要
 /// 把整张路由表翻完；冷门种子根本到不了这个数，会一直查到网络边缘。
-const GET_PEERS_ENOUGH_PEERS: usize = 8;
+const GET_PEERS_ENOUGH_PEERS: usize = 32;
+/// announce_peer 复用 get_peers 返回 token 的缓存上限与有效期。
+/// BEP 5 要求 announce_peer 的 token 必须来自之前一次 get_peers；每次
+/// announce 都重新查一遍会把 announce 成本翻倍并触发远端限流。缓存
+/// 4 分钟（远端 token 常见有效期 5~10 分钟），过期后自动重查。
+const ANNOUNCE_TOKEN_CACHE_MAX: usize = 2048;
+const ANNOUNCE_TOKEN_TTL: Duration = Duration::from_secs(240);
 
 /// 是否该结束 get_peers 迭代。
 ///
@@ -141,6 +147,10 @@ pub struct Dht {
     /// 洪水攻击可瞬时堆出十万级任务；满载时直接丢包——UDP 无序可靠
     /// 语义，KRPC 查询自带 tid 重试）。
     recv_permits: Arc<Semaphore>,
+    /// get_peers 响应里拿到的 announce token 缓存：
+    /// (节点地址, info_hash) → (token, 获取时刻)。
+    /// announce_peer 直接复用，未命中/过期再补查 get_peers。
+    announce_token_cache: Mutex<HashMap<(SocketAddr, InfoHash), (Vec<u8>, std::time::Instant)>>,
     /// 待响应查询表：(来源地址, 事务 id) → 响应送达通道。
     ///
     /// 单一 socket 只有一个常驻接收者（`recv_loop`），查询方不能自行
@@ -165,6 +175,9 @@ pub struct Dht {
     v6_socket: bool,
     /// 取消令牌。
     cancel: CancellationToken,
+    /// bootstrap 串行锁：run() 后台 bootstrap 与首次 get_peers 的 bootstrap
+    /// 可能同时发生，不加锁会对同一批 bootstrap 节点重复发两轮查询风暴。
+    bootstrap_lock: Mutex<()>,
 }
 
 impl Dht {
@@ -189,12 +202,21 @@ impl Dht {
         let mut salt = [0u8; 8];
         getrandom::fill(&mut salt).expect("系统随机源不可用");
 
-        // 从持久化加载路由表
-        let table = if let Some(path) = &config.routing_table_file {
+        // 从持久化加载路由表。持久化文件里保存的是上次进程的 our_id：
+        // 本次若是新随机 ID，必须用新 ID 重建路由表（重新按新 ID 分桶），
+        // 否则 bucket 划分仍围绕旧 ID，与对外宣称的 our_id 不一致。
+        let mut table = if let Some(path) = &config.routing_table_file {
             load_routing_table(path).unwrap_or_else(|| RoutingTable::new(node_id))
         } else {
             RoutingTable::new(node_id)
         };
+        if table.our_id() != node_id {
+            let mut rebuilt = RoutingTable::new(node_id);
+            for n in table.all_nodes() {
+                rebuilt.add(n);
+            }
+            table = rebuilt;
+        }
 
         Ok(Arc::new(Self {
             socket: socket.into(),
@@ -204,11 +226,13 @@ impl Dht {
             known_peers: Arc::new(Mutex::new(HashMap::new())),
             known_order: Arc::new(Mutex::new(VecDeque::new())),
             recv_permits: Arc::new(Semaphore::new(RECV_CONCURRENCY)),
+            announce_token_cache: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             routing_table_file: config.routing_table_file,
             enable_ipv6: config.enable_ipv6,
             v6_socket: local_addr.is_ipv6(),
             cancel: CancellationToken::new(),
+            bootstrap_lock: Mutex::new(()),
         }))
     }
 
@@ -264,14 +288,21 @@ impl Dht {
     pub fn spawn_background(self: &Arc<Self>) {
         let dht = self.clone();
         tokio::spawn(async move { dht.recv_loop().await });
-        // 定期保存路由表（每 5 分钟）
+        // 定期保存路由表（每 5 分钟），shutdown 时必须一并退出：
+        // 旧实现循环不监听 cancel，导致 DHT 关闭后任务与 socket 永久泄漏
+        // （每完成一个任务就多一个每 5 分钟醒来的僵尸任务）。
         if self.routing_table_file.is_some() {
             let dht = self.clone();
             tokio::spawn(async move {
                 let mut iv = tokio::time::interval(Duration::from_secs(300));
+                iv.tick().await; // 首个 tick 立即触发，先跳过
                 loop {
-                    iv.tick().await;
-                    dht.save_routing_table_async().await;
+                    tokio::select! {
+                        _ = dht.cancel.cancelled() => break,
+                        _ = iv.tick() => {
+                            dht.save_routing_table_async().await;
+                        }
+                    }
                 }
             });
         }
@@ -353,15 +384,15 @@ impl Dht {
             IncomingQuery::FindNode { tid, id, target } => {
                 self.add_node(NodeEntry { id, addr: from }).await;
                 let table = self.table.read().await;
-                let closest = table.closest(&target, K);
-                let token = self.make_token(&id);
-                let resp = self.encode_nodes_response(&tid, &closest, from, Some(&token));
+                let (v4, v6) = self.closest_by_family(&table, &target, from);
+                let token = self.make_token(&id, from.ip());
+                let resp = self.encode_nodes_response(&tid, &v4, &v6, Some(&token));
                 drop(table);
                 let _ = self.send_wire(&resp, from).await;
             }
             IncomingQuery::GetPeers { tid, id, info_hash } => {
                 self.add_node(NodeEntry { id, addr: from }).await;
-                let token = self.make_token(&id);
+                let token = self.make_token(&id, from.ip());
                 let peers = self
                     .known_peers
                     .lock()
@@ -369,25 +400,25 @@ impl Dht {
                     .get(&info_hash)
                     .cloned()
                     .unwrap_or_default();
-                if !peers.is_empty() {
-                    let peer_addrs: Vec<PeerAddr> =
-                        peers.iter().map(|a| PeerAddr { addr: *a }).collect();
-                    let resp = crate::krpc::encode_get_peers_response_with_peers(
-                        &tid,
-                        &self.our_id,
-                        &peer_addrs,
-                        &token,
-                    );
-                    let _ = self.send_wire(&resp, from).await;
-                } else {
-                    // 没有已知 peer → 返回最近的 K 个节点
+                let target_node = NodeId::from_info_hash(info_hash);
+                let (v4, v6) = {
                     let table = self.table.read().await;
-                    let target_node = NodeId::from_info_hash(info_hash);
-                    let closest = table.closest(&target_node, K);
-                    let resp = self.encode_nodes_response(&tid, &closest, from, Some(&token));
-                    drop(table);
-                    let _ = self.send_wire(&resp, from).await;
-                }
+                    self.closest_by_family(&table, &target_node, from)
+                };
+                let peer_addrs: Vec<PeerAddr> =
+                    peers.iter().map(|a| PeerAddr { addr: *a }).collect();
+                // 无论有没有 peers 都附带最近节点（nodes/nodes6）：
+                // 对端既能立即拿到 peer，也能继续向更近的节点扩散，
+                // 不会因为一个节点回了 peers 就丢掉后续线索。
+                let resp = crate::krpc::encode_get_peers_response_full(
+                    &tid,
+                    &self.our_id,
+                    &peer_addrs,
+                    &v4,
+                    &v6,
+                    &token,
+                );
+                let _ = self.send_wire(&resp, from).await;
             }
             IncomingQuery::AnnouncePeer {
                 tid,
@@ -397,9 +428,8 @@ impl Dht {
                 implied_port,
                 token,
             } => {
-                // 校验 token
-                let expected = self.make_token(&id);
-                if token != expected {
+                // 校验 token（绑定远端 ID + 来源 IP + 时间轮换）
+                if !self.verify_token(&id, from.ip(), &token) {
                     let err = crate::krpc::encode_error(&tid, 203, "Invalid token");
                     let _ = self.send_wire(&err, from).await;
                     return Ok(());
@@ -421,35 +451,33 @@ impl Dht {
         Ok(())
     }
 
-    /// 编码节点响应：请求方是 IPv6 时按 BEP 32 附回 `nodes6`（IPv6 节点），
-    /// IPv4 节点始终走 `nodes` 字段。
+    /// 按请求方地址族取最近 K 个节点：
+    /// - IPv4 请求方（或未启用 IPv6）：只给 IPv4 节点，`nodes` 列表不被 v6 挤占；
+    /// - IPv6 请求方：IPv4 与 IPv6 各自取最近 K 个（BEP 32 的 nodes + nodes6）。
+    fn closest_by_family(
+        &self,
+        table: &RoutingTable,
+        target: &NodeId,
+        from: SocketAddr,
+    ) -> (Vec<NodeEntry>, Vec<NodeEntry>) {
+        let v4 = table.closest_where(target, K, |n| n.addr.is_ipv4());
+        if self.enable_ipv6 && from.is_ipv6() {
+            let v6 = table.closest_where(target, K, |n| n.addr.is_ipv6());
+            (v4, v6)
+        } else {
+            (v4, Vec::new())
+        }
+    }
+
+    /// 编码节点响应（v4 走 `nodes`，v6 走 `nodes6`）。
     fn encode_nodes_response(
         &self,
         tid: &[u8],
-        closest: &[NodeEntry],
-        from: SocketAddr,
+        v4: &[NodeEntry],
+        v6: &[NodeEntry],
         token: Option<&[u8]>,
     ) -> Vec<u8> {
-        if !self.enable_ipv6 || !from.is_ipv6() {
-            let v4: Vec<NodeEntry> = closest
-                .iter()
-                .filter(|n| n.addr.is_ipv4())
-                .cloned()
-                .collect();
-            // 纯 v4 响应：v6 节点无处安放（对端未声明 v6 能力）
-            return encode_response_v6(tid, &self.our_id, &v4, &[], token);
-        }
-        let v4: Vec<NodeEntry> = closest
-            .iter()
-            .filter(|n| n.addr.is_ipv4())
-            .cloned()
-            .collect();
-        let v6: Vec<NodeEntry> = closest
-            .iter()
-            .filter(|n| n.addr.is_ipv6())
-            .cloned()
-            .collect();
-        encode_response_v6(tid, &self.our_id, &v4, &v6, token)
+        encode_response_v6(tid, &self.our_id, v4, v6, token)
     }
 
     /// 添加已知 peer（用于 announce_peer 与本端下载宣告）。
@@ -493,15 +521,119 @@ impl Dht {
         table.add(entry);
     }
 
+    /// token 时间片长度（秒）：每 5 分钟轮换，校验时接受当前与上一片。
+    const TOKEN_EPOCH_SECS: u64 = 300;
+
+    fn token_ip_bytes(ip: IpAddr) -> Vec<u8> {
+        match ip {
+            IpAddr::V4(v4) => {
+                let mut b = Vec::with_capacity(5);
+                b.push(4);
+                b.extend_from_slice(&v4.octets());
+                b
+            }
+            IpAddr::V6(v6) => {
+                // 双栈 socket 收到的 v4-mapped 地址统一按 IPv4 处理，
+                // 保证 get_peers 与 announce_peer 来源地址口径一致。
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let mut b = Vec::with_capacity(5);
+                    b.push(4);
+                    b.extend_from_slice(&v4.octets());
+                    b
+                } else {
+                    let mut b = Vec::with_capacity(17);
+                    b.push(6);
+                    b.extend_from_slice(&v6.octets());
+                    b
+                }
+            }
+        }
+    }
+
+    fn token_epoch() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / Self::TOKEN_EPOCH_SECS)
+            .unwrap_or(0)
+    }
+
     /// 生成 token（用于校验 announce_peer）。
-    /// token = SHA1(远端 ID || 本端 ID || salt) 前 8 字节。
-    fn make_token(&self, remote_id: &NodeId) -> Vec<u8> {
+    /// token = SHA1(版本 || 远端 ID || 来源 IP || 本端 ID || salt || 时间片)[:8]。
+    ///
+    /// 旧实现只绑定远端 ID、不含来源 IP 也不轮换：一次 get_peers 获得的
+    /// token 可被同 ID 的攻击者永久复用/跨网段伪造 announce。绑定来源 IP
+    /// 与 5 分钟时间片（兼容上一片）可阻断重放，同时不影响正常客户端。
+    fn make_token_at(&self, remote_id: &NodeId, ip: IpAddr, epoch: u64) -> Vec<u8> {
         let mut h = Sha1::new();
+        h.update(b"xfer-dht-token-v2");
         h.update(remote_id.as_bytes());
+        h.update(Self::token_ip_bytes(ip));
         h.update(self.our_id.as_bytes());
         h.update(self.token_salt);
+        h.update(epoch.to_le_bytes());
         let r: [u8; 20] = h.finalize().into();
         r[..8].to_vec()
+    }
+
+    fn make_token(&self, remote_id: &NodeId, ip: IpAddr) -> Vec<u8> {
+        self.make_token_at(remote_id, ip, Self::token_epoch())
+    }
+
+    fn verify_token(&self, remote_id: &NodeId, ip: IpAddr, token: &[u8]) -> bool {
+        let now = Self::token_epoch();
+        let mut ok = false;
+        for epoch in [now, now.saturating_sub(1)] {
+            let expected = self.make_token_at(remote_id, ip, epoch);
+            // 定长比较，避免按字节提前返回
+            let mut diff = (token.len() ^ expected.len()) as u8;
+            for (a, b) in token.iter().zip(expected.iter()) {
+                diff |= a ^ b;
+            }
+            if diff == 0 {
+                ok = true;
+            }
+        }
+        ok
+    }
+
+    async fn cache_announce_token(&self, addr: SocketAddr, info_hash: InfoHash, token: &[u8]) {
+        if token.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut cache = self.announce_token_cache.lock().await;
+        if cache.len() >= ANNOUNCE_TOKEN_CACHE_MAX {
+            cache.retain(|_, (_, t)| now.duration_since(*t) < ANNOUNCE_TOKEN_TTL);
+            if cache.len() >= ANNOUNCE_TOKEN_CACHE_MAX {
+                // 仍然爆满（大量 hash 同时有效）：清掉最早的一半，保持有界
+                let mut keys: Vec<(SocketAddr, InfoHash)> = cache.keys().copied().collect();
+                keys.sort_by_key(|k| cache.get(k).map(|(_, t)| *t));
+                for k in keys.into_iter().take(cache.len() / 2) {
+                    cache.remove(&k);
+                }
+            }
+        }
+        cache.insert(
+            (Self::canonical_addr(addr), info_hash),
+            (token.to_vec(), now),
+        );
+    }
+
+    async fn cached_announce_token(
+        &self,
+        addr: SocketAddr,
+        info_hash: InfoHash,
+    ) -> Option<Vec<u8>> {
+        let key = (Self::canonical_addr(addr), info_hash);
+        let mut cache = self.announce_token_cache.lock().await;
+        match cache.get(&key) {
+            Some((tok, at)) if at.elapsed() < ANNOUNCE_TOKEN_TTL => Some(tok.clone()),
+            Some(_) => {
+                cache.remove(&key);
+                None
+            }
+            None => None,
+        }
     }
 
     // ------------------------------------------------------------------
@@ -512,6 +644,18 @@ impl Dht {
     ///
     /// `enable_ipv6` 为 true 时同时解析 BOOTSTRAP_V6（BEP 32），v6 查询
     /// 由双栈 socket 直接发出。
+    /// 仅在路由表为空时执行一次 bootstrap；并发调用串行等待，不会重复查询。
+    pub async fn ensure_bootstrapped(self: &Arc<Self>) -> Result<(), String> {
+        let _guard = self.bootstrap_lock.lock().await;
+        {
+            let table = self.table.read().await;
+            if !table.is_empty() {
+                return Ok(());
+            }
+        }
+        self.bootstrap().await
+    }
+
     pub async fn bootstrap(self: &Arc<Self>) -> Result<(), String> {
         let bootstrap_addrs = resolve_bootstrap(self.enable_ipv6).await;
         if bootstrap_addrs.is_empty() {
@@ -552,8 +696,23 @@ impl Dht {
             }
         }
 
-        // 向新发现的节点继续 find_node（一轮迭代，并发）
-        let to_query: Vec<NodeEntry> = discovered.into_iter().take(K).collect();
+        // 向新发现的节点继续 find_node（一轮迭代，并发）。
+        // 此前只问最近的 K 个（8 个）：每个响应都带一组节点，但大量
+        // 健康节点在更外层时路由表仍只有 8+8 个，冷启动 get_peers 的
+        // 候选池很快枯竭。全部并发询问（上限与 get_peers 候选池一致）不
+        // 增加最坏等待时间（同轮并行，各自 3s 超时），却能一次填满更
+        // 多 bucket，为后续每轮查询提供更宽的节点来源。
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(self.our_id);
+        let mut to_query: Vec<NodeEntry> = Vec::new();
+        for n in discovered {
+            if to_query.len() >= GET_PEERS_CANDIDATES {
+                break;
+            }
+            if seen.insert(n.id) {
+                to_query.push(n);
+            }
+        }
         let mut set = tokio::task::JoinSet::new();
         for n in &to_query {
             let dht = self.clone();
@@ -609,9 +768,9 @@ impl Dht {
             all_known = table.closest(&target_node, GET_PEERS_CANDIDATES);
         }
 
-        // 如果路由表为空，尝试 bootstrap
+        // 如果路由表为空，尝试 bootstrap（与后台 bootstrap 串行，避免重复）
         if all_known.is_empty() {
-            self.bootstrap().await?;
+            self.ensure_bootstrapped().await?;
             let table = self.table.read().await;
             all_known = table.closest(&target_node, GET_PEERS_CANDIDATES);
         }
@@ -658,7 +817,12 @@ impl Dht {
                 let Ok((node, r)) = joined else { continue };
                 match r {
                     Ok(resp) => {
-                        announce_nodes.push(node.clone());
+                        // 只有响应里带 token 的节点才能作为 announce_peer 目标；
+                        // 没 token 的节点即使回了 peers，后续宣告也会被它拒绝
+                        // （旧实现照样记进去，再补一次 get_peers 仍拿不到 token）。
+                        if !resp.token.is_empty() {
+                            announce_nodes.push(node.clone());
+                        }
                         if let Some(peers) = resp.peers {
                             all_peers.extend(peers.iter().map(|p| p.addr));
                         }
@@ -684,8 +848,10 @@ impl Dht {
             if !all_peers.is_empty() && hit_at.is_none() {
                 hit_at = Some(tokio::time::Instant::now());
             }
-            if new_nodes.is_empty() {
-                // 这一轮没有任何更近的节点：已经问到网络边缘
+            if new_nodes.is_empty() && all_known.iter().all(|n| visited.contains(&n.id)) {
+                // 没有新节点，且本轮候选池里所有已知节点都问过了：已经问到网络边缘。
+                // 注意不能只看 new_nodes.is_empty() —— all_known 里可能还有前几轮
+                // 扩展出、尚未访问的最近节点，提前 break 会把它们直接丢掉。
                 break;
             }
 
@@ -705,6 +871,10 @@ impl Dht {
         // 去重 peer 列表
         all_peers.sort();
         all_peers.dedup();
+        // announce_peer 只取前 K 个节点：必须按离 info_hash 由近到远排，
+        // 否则 JoinSet 完成顺序决定宣告对象，可能全落在离目标很远、没人来查的节点上。
+        announce_nodes.sort_by_key(|n| n.id.xor(&target_node));
+        announce_nodes.dedup_by(|a, b| a.id == b.id);
 
         Ok(GetPeersResult {
             peers: all_peers,
@@ -721,10 +891,13 @@ impl Dht {
     ) -> Result<(), String> {
         let mut success = 0;
         for n in announce_nodes.iter().take(K) {
-            // 需要先获取 token（通过 get_peers 查询时已获得，这里补查）
-            let token = match self.get_peers_query(n.addr, info_hash).await {
-                Ok(resp) => resp.token,
-                Err(_) => continue,
+            // 优先复用刚才 get_peers 拿到的 token；未命中/过期才补查。
+            let token = match self.cached_announce_token(n.addr, info_hash).await {
+                Some(t) => t,
+                None => match self.get_peers_query(n.addr, info_hash).await {
+                    Ok(resp) => resp.token,
+                    Err(_) => continue,
+                },
             };
             let tid = gen_tid();
             // implied_port 必须为 false：BEP 5 规定该位为 1 时对端**忽略
@@ -748,9 +921,19 @@ impl Dht {
         // 同时记入本端已知 peer——端口必须用上面宣告的 BT 监听端口，
         // 不能用 DHT socket 的端口：其他节点向我们查 get_peers 时会拿到
         // 这条记录，端口写错等于把死地址散播出去。
+        // DHT socket 绑定在通配地址（0.0.0.0 / [::]），local_addr 的 IP 是
+        // 未指定地址，直接记进去会让查我们的节点拿到 0.0.0.0:port 这种
+        // 死地址；改用路由探测得到的本机出口 IP（失败则不记）。
         let local = self.local_addr()?;
-        self.add_known_peer(info_hash, SocketAddr::new(local.ip(), port))
-            .await;
+        if local.ip().is_unspecified() {
+            for ip in detect_local_ips().await {
+                self.add_known_peer(info_hash, SocketAddr::new(ip, port))
+                    .await;
+            }
+        } else {
+            self.add_known_peer(info_hash, SocketAddr::new(local.ip(), port))
+                .await;
+        }
         Ok(())
     }
 
@@ -789,6 +972,9 @@ impl Dht {
                 id: resp.responder_id,
                 addr,
             });
+        }
+        if !resp.token.is_empty() {
+            self.cache_announce_token(addr, info_hash, &resp.token).await;
         }
         Ok(resp)
     }
@@ -887,6 +1073,38 @@ impl Dht {
         drop(table);
         write_routing_table_file(path, &j);
     }
+}
+
+/// 探测本机对外出口 IP（UDP connect 只查路由表，不发包）。
+/// 返回可用的 IPv4（有默认路由时）以及可能的 IPv6 地址。
+async fn detect_local_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+        if s.connect("8.8.8.8:53").await.is_ok() {
+            if let Ok(addr) = s.local_addr() {
+                if !addr.ip().is_unspecified() {
+                    ips.push(addr.ip());
+                }
+            }
+        }
+    }
+    if let Ok(s) = UdpSocket::bind("[::]:0").await {
+        if s.connect("[2001:4860:4860::8888]:53").await.is_ok() {
+            if let Ok(addr) = s.local_addr() {
+                let ip = match addr.ip() {
+                    IpAddr::V6(v6) => v6
+                        .to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(v6)),
+                    v4 => v4,
+                };
+                if !ip.is_unspecified() && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
 }
 
 /// 路由表 JSON 落盘（临时文件 + rename 原子替换）。
@@ -1045,6 +1263,51 @@ mod tests {
             }
         });
         socket
+    }
+
+    #[test]
+    fn token_binds_remote_ip_and_rotates() {
+        let dht = Dht::new(DhtConfig {
+            node_id: Some(node_id_from_seed(b"token-test")),
+            listen_port: 0,
+            bind_addr: Some("127.0.0.1".into()),
+            routing_table_file: None,
+            enable_ipv6: false,
+        });
+        // 在同步测试里直接构造需要运行时；改用手动构造字段不可行，
+        // 统一放到下面的 tokio 测试覆盖，这里只验证静态常量关系。
+        let _ = dht;
+        assert_eq!(Dht::TOKEN_EPOCH_SECS, 300);
+    }
+
+    #[tokio::test]
+    async fn token_verifies_same_ip_and_rejects_other_ip_or_stale_epoch() {
+        let dht = Dht::new(DhtConfig {
+            node_id: Some(node_id_from_seed(b"token-test")),
+            listen_port: 0,
+            bind_addr: Some("127.0.0.1".into()),
+            routing_table_file: None,
+            enable_ipv6: false,
+        })
+        .await
+        .unwrap();
+        let remote = node_id_from_seed(b"remote-node");
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let other_ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let token = dht.make_token(&remote, ip);
+        assert!(dht.verify_token(&remote, ip, &token));
+        assert!(!dht.verify_token(&remote, other_ip, &token));
+        // v4-mapped 与 IPv4 同口径
+        let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        assert!(dht.verify_token(&remote, mapped, &token));
+        // 上一个时间片仍兼容，过期两片以上失效
+        let epoch = Dht::token_epoch();
+        let old = dht.make_token_at(&remote, ip, epoch.saturating_sub(1));
+        assert!(dht.verify_token(&remote, ip, &old));
+        let too_old = dht.make_token_at(&remote, ip, epoch.saturating_sub(3));
+        assert!(!dht.verify_token(&remote, ip, &too_old));
+        // 错误 token 不得通过
+        assert!(!dht.verify_token(&remote, ip, b"wrongtok"));
     }
 
     #[tokio::test]

@@ -7167,7 +7167,14 @@ async fn drive_bt_download(
             announce_urls.push(url);
         }
     }
-
+    // 统一去重（保持首次出现顺序）：种子 announce 与 announce-list 常含
+    // 重复条目，tracker 过多会重复请求、拖慢冷启动并浪费连接/解析开销。
+    {
+        let mut seen = std::collections::HashSet::new();
+        announce_urls.retain(|u| seen.insert(u.clone()));
+        let mut seen = std::collections::HashSet::new();
+        udp_announce_urls.retain(|u| seen.insert(u.clone()));
+    }
     let mut rand12 = [0u8; 12];
     getrandom::fill(&mut rand12).map_err(|e| TaskFailure::Bt(format!("随机源失败: {e}")))?;
     // 网络发现开关（全局选项）：DHT / DHT6 / PEX / LSD / 端口映射。
@@ -7176,6 +7183,8 @@ async fn drive_bt_download(
     let (dht_enabled, dht_ipv6, pex, enable_lpd, enable_port_mapping) = _mgr.bt_network_flags();
     let enable_dht = dht_enabled && meta.as_ref().map(|m| !m.info.private).unwrap_or(true);
     let (max_peers, adaptive) = _mgr.bt_options(task);
+    // 先钳范围再转 u32，避免超大 max_peers 经 `as u32` 截断回绕
+    let numwant = max_peers.clamp(50, 200) as u32;
     let (dl_limit, ul_limit) = _mgr.rate_limits();
     let (encryption, bt_protocol) = _mgr.bt_modes(task);
     // 磁力解析流程：用户尚未勾选时以"空选择"占位启动——仅获取元数据，
@@ -7204,7 +7213,7 @@ async fn drive_bt_download(
         adaptive,
         // 一次 announce 尽量多要候选节点（tracker 会自行封顶）；
         // 连接数仍由 max_peers 控制，多出来的候选只用于筛快节点。
-        numwant: (max_peers as u32).clamp(50, 200),
+        numwant,
         announce_urls,
         udp_announce_urls,
         pipeline: 0, // 自适应 16→256

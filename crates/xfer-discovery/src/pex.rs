@@ -20,10 +20,14 @@
 //! - 定期（约每分钟）发送 PEX 消息。
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use xfer_bencode::{decode, encode, Value};
 use xfer_types::PeerId;
+
+/// 单条 PEX 消息最多接受的 peer 数：对端可把 added/added6/dropped 编到
+/// 消息上限（2MiB）；无上限解析/后续逐条入库会放大 CPU 与内存开销。
+const MAX_PEX_PEERS: usize = 200;
 
 /// PEX 消息扩展名称（握手中协商用）。
 pub const PEX_EXT_NAME: &str = "ut_pex";
@@ -58,31 +62,61 @@ pub struct PexMessage {
 impl PexMessage {
     /// 编码为 bencode 字典（用于 ext 消息 payload）。
     ///
-    /// 注意：IPv6 peer 无法编码为 PEX v1 的 IPv4 compact 格式，会被跳过。
-    /// `added` 和 `added.f` 的长度始终保持一致。
+    /// IPv4 peer 写入 `added`/`added.f`/`dropped`（BEP 11）；
+    /// IPv6 peer 写入 `added6`/`added6.f`/`dropped6`（BEP 16，18 字节 compact）。
+    /// 每个标志数组与其对应地址数组条目数严格一致。
     pub fn encode(&self) -> Vec<u8> {
         let mut map = BTreeMap::new();
 
-        // added: compact peers（跳过 IPv6，PEX v1 只支持 IPv4）
+        // IPv4: added / added.f / dropped
         let mut added_bytes = Vec::new();
         let mut added_f: Vec<u8> = Vec::new();
+        let mut added6_bytes = Vec::new();
+        let mut added6_f: Vec<u8> = Vec::new();
         for p in &self.added {
-            if let Some(bytes) = compact_peer_bytes(&p.addr) {
-                added_bytes.extend_from_slice(&bytes);
-                added_f.push(p.flags);
+            match p.addr.ip() {
+                IpAddr::V4(_) => {
+                    if let Some(bytes) = compact_peer_bytes(&p.addr) {
+                        added_bytes.extend_from_slice(&bytes);
+                        added_f.push(p.flags);
+                    }
+                }
+                IpAddr::V6(_) => {
+                    if let Some(bytes) = compact_peer6_bytes(&p.addr) {
+                        added6_bytes.extend_from_slice(&bytes);
+                        added6_f.push(p.flags);
+                    }
+                }
             }
         }
         map.insert(b"added".to_vec(), Value::Bytes(added_bytes));
         map.insert(b"added.f".to_vec(), Value::Bytes(added_f));
+        if !added6_bytes.is_empty() {
+            map.insert(b"added6".to_vec(), Value::Bytes(added6_bytes));
+            map.insert(b"added6.f".to_vec(), Value::Bytes(added6_f));
+        }
 
-        // dropped: compact peers（跳过 IPv6）
+        // dropped（IPv4）+ dropped6（IPv6）
         let mut dropped_bytes = Vec::new();
+        let mut dropped6_bytes = Vec::new();
         for addr in &self.dropped {
-            if let Some(bytes) = compact_peer_bytes(addr) {
-                dropped_bytes.extend_from_slice(&bytes);
+            match addr.ip() {
+                IpAddr::V4(_) => {
+                    if let Some(bytes) = compact_peer_bytes(addr) {
+                        dropped_bytes.extend_from_slice(&bytes);
+                    }
+                }
+                IpAddr::V6(_) => {
+                    if let Some(bytes) = compact_peer6_bytes(addr) {
+                        dropped6_bytes.extend_from_slice(&bytes);
+                    }
+                }
             }
         }
         map.insert(b"dropped".to_vec(), Value::Bytes(dropped_bytes));
+        if !dropped6_bytes.is_empty() {
+            map.insert(b"dropped6".to_vec(), Value::Bytes(dropped6_bytes));
+        }
 
         encode(&Value::Dict(map))
     }
@@ -113,6 +147,26 @@ impl PexMessage {
         if let Some(Value::Bytes(dropped)) = d.get(b"dropped".as_slice()) {
             msg.dropped = parse_compact_peers(dropped);
         }
+
+        // BEP 16 IPv6 fields: added6 + added6.f
+        if let Some(Value::Bytes(added6)) = d.get(b"added6".as_slice()) {
+            let flags = d
+                .get(b"added6.f".as_slice())
+                .and_then(Value::as_bytes)
+                .unwrap_or(&[]);
+            let peers = parse_compact6_peers(added6);
+            for (i, addr) in peers.into_iter().enumerate() {
+                let flag = flags.get(i).copied().unwrap_or(0);
+                msg.added.push(PexPeer { addr, flags: flag });
+            }
+        }
+
+        // dropped6
+        if let Some(Value::Bytes(dropped6)) = d.get(b"dropped6".as_slice()) {
+            msg.dropped.extend(parse_compact6_peers(dropped6));
+        }
+        msg.added.truncate(MAX_PEX_PEERS);
+        msg.dropped.truncate(MAX_PEX_PEERS);
 
         Ok(msg)
     }
@@ -197,13 +251,41 @@ fn compact_peer_bytes(addr: &SocketAddr) -> Option<[u8; 6]> {
     Some([ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
 }
 
+/// 将 IPv6 SocketAddr 编码为 18 字节 compact（16 IP + 2 端口 BE）。
+fn compact_peer6_bytes(addr: &SocketAddr) -> Option<[u8; 18]> {
+    let IpAddr::V6(v6) = addr.ip() else {
+        return None;
+    };
+    let mut out = [0u8; 18];
+    out[..16].copy_from_slice(&v6.octets());
+    out[16..].copy_from_slice(&addr.port().to_be_bytes());
+    Some(out)
+}
+
 /// 从 compact 格式解析 peer 列表（每 6 字节一个）。
 fn parse_compact_peers(data: &[u8]) -> Vec<SocketAddr> {
     let mut peers = Vec::with_capacity(data.len() / 6);
     for chunk in data.chunks_exact(6) {
         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-        peers.push(SocketAddr::new(IpAddr::V4(ip), port));
+        if port != 0 && !ip.is_unspecified() && !ip.is_multicast() {
+            peers.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    peers
+}
+
+/// 从 IPv6 compact 格式解析 peer 列表（每 18 字节一个）。
+fn parse_compact6_peers(data: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::with_capacity(data.len() / 18);
+    for chunk in data.chunks_exact(18) {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&chunk[..16]);
+        let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+        let ip = Ipv6Addr::from(octets);
+        if port != 0 && !ip.is_unspecified() && !ip.is_multicast() {
+            peers.push(SocketAddr::new(IpAddr::V6(ip), port));
+        }
     }
     peers
 }
@@ -298,6 +380,52 @@ mod tests {
         let (new_peers, dropped) = pex.handle_message(&msg);
         assert_eq!(new_peers.len(), 1);
         assert_eq!(dropped.len(), 1);
+    }
+
+    #[test]
+    fn pex_message_ipv6_roundtrip_bep16() {
+        let msg = PexMessage {
+            added: vec![
+                PexPeer {
+                    addr: "1.2.3.4:6881".parse().unwrap(),
+                    flags: flags::UTP,
+                },
+                PexPeer {
+                    addr: "[2001:db8::9]:51413".parse().unwrap(),
+                    flags: flags::ENCRYPTION | flags::HOLEPUNCH,
+                },
+            ],
+            dropped: vec![
+                "1.2.3.5:6881".parse().unwrap(),
+                "[2001:db8::10]:6882".parse().unwrap(),
+            ],
+        };
+        let wire = msg.encode();
+        let decoded = PexMessage::decode(&wire).unwrap();
+        assert_eq!(decoded.added.len(), 2);
+        assert_eq!(decoded.dropped.len(), 2);
+        let v6 = decoded
+            .added
+            .iter()
+            .find(|p| p.addr.is_ipv6())
+            .expect("IPv6 added peer 必须保留");
+        assert_eq!(v6.addr, "[2001:db8::9]:51413".parse().unwrap());
+        assert_eq!(v6.flags, flags::ENCRYPTION | flags::HOLEPUNCH);
+        assert!(decoded
+            .dropped
+            .iter()
+            .any(|a| *a == "[2001:db8::10]:6882".parse::<SocketAddr>().unwrap()));
+        // added6.f 长度必须与 added6 条目数一致（1:1）
+        let v = xfer_bencode::decode(&wire).unwrap();
+        let d = v.as_dict().unwrap();
+        assert_eq!(
+            d.get(b"added6".as_slice()).unwrap().as_bytes().unwrap().len(),
+            18
+        );
+        assert_eq!(
+            d.get(b"added6.f".as_slice()).unwrap().as_bytes().unwrap().len(),
+            1
+        );
     }
 
     #[test]

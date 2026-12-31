@@ -76,6 +76,30 @@ pub struct UdpTracker {
     connection_id: Option<(SocketAddr, u64, Instant)>,
 }
 
+/// 规范化地址用于来源比对：双栈 socket 上 IPv4 来源会呈现 v4-mapped，
+/// 与 tracker_addr 的纯 IPv4 字面量必须按同一口径比较。
+fn canonical_endpoint(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        _ => addr,
+    }
+}
+
+/// 判断收到的数据报是否来自目标 tracker（忽略来源的包可能是过期响应
+/// 或其他主机注入，不能作为本次请求结果，更不能触发提前报错）。
+fn from_tracker(from: SocketAddr, tracker_addr: SocketAddr) -> bool {
+    canonical_endpoint(from) == canonical_endpoint(tracker_addr)
+}
+
+/// 校验事务 id：长度不足/不匹配的包应忽略而非直接报错（UDP 上可能
+/// 收到延迟到达的旧响应或伪造包，一次误杀会让整轮 announce 失败）。
+fn response_tid_matches(data: &[u8], expected_tid: u32) -> bool {
+    data.len() >= 8 && u32::from_be_bytes(data[4..8].try_into().unwrap()) == expected_tid
+}
+
 impl UdpTracker {
     /// 绑定 UDP socket（系统分配端口）。
     ///
@@ -139,13 +163,24 @@ impl UdpTracker {
         // 2. 发送 announce 请求（5s 重发，10s 放弃）
         let resp = self.announce_with_retry(tracker_addr, conn_id, req).await;
 
-        // 如果 announce 失败且 connection_id 可能过期，重置后重试
-        if let Err(UdpTrackerError::Protocol(ref msg)) = resp {
-            if msg.contains("connection_id") || msg.contains("invalid") {
-                self.connection_id = None;
-                let conn_id = self.get_connection_id(tracker_addr).await?;
-                return self.announce_with_retry(tracker_addr, conn_id, req).await;
+        // 如果 announce 失败且 connection_id 可能过期（tracker 以 error
+        // 响应返回 "Connection ID timeout/mismatch" 等），重置后重试一次。
+        // 旧实现只匹配 Protocol 错误，真正来自 tracker 的过期提示是
+        // TrackerError，永远不会触发重新 connect。
+        let stale_conn = match &resp {
+            Err(UdpTrackerError::Protocol(msg)) | Err(UdpTrackerError::TrackerError(msg)) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("connection") && lower.contains("id")
+                    || lower.contains("invalid")
+                    || lower.contains("expired")
+                    || lower.contains("timeout")
             }
+            _ => false,
+        };
+        if stale_conn {
+            self.connection_id = None;
+            let conn_id = self.get_connection_id(tracker_addr).await?;
+            return self.announce_with_retry(tracker_addr, conn_id, req).await;
         }
         resp
     }
@@ -188,24 +223,33 @@ impl UdpTracker {
                 .map_err(|e| UdpTrackerError::Network(e.to_string()))?;
 
             let mut buf = vec![0u8; 64];
-            match timeout(
-                Duration::min(delay, remaining),
-                self.socket.recv_from(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok((n, _))) => {
-                    return parse_connect_response(&buf[..n], transaction_id);
+            // 本轮等待窗口内可能收到来源不符/旧 tid 的无关 UDP 包（双栈
+            // socket 上尤其常见）：忽略并继续等待，直到收到来自 tracker
+            // 且 tid 匹配的响应或窗口到期。
+            let attempt_deadline = Instant::now() + Duration::min(delay, remaining);
+            loop {
+                let wait = attempt_deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break;
                 }
-                Ok(Err(e)) => return Err(UdpTrackerError::Network(e.to_string())),
-                Err(_) => {
-                    // 超时，加倍重试间隔
-                    delay *= 2;
-                    if delay > Duration::from_secs(5) {
-                        delay = Duration::from_secs(5);
+                match timeout(wait, self.socket.recv_from(&mut buf)).await {
+                    Ok(Ok((n, from))) => {
+                        if !from_tracker(from, tracker_addr) {
+                            continue;
+                        }
+                        if !response_tid_matches(&buf[..n], transaction_id) {
+                            continue;
+                        }
+                        return parse_connect_response(&buf[..n], transaction_id);
                     }
-                    continue;
+                    Ok(Err(e)) => return Err(UdpTrackerError::Network(e.to_string())),
+                    Err(_) => break,
                 }
+            }
+            // 本轮窗口到期：加倍重试间隔
+            delay *= 2;
+            if delay > Duration::from_secs(5) {
+                delay = Duration::from_secs(5);
             }
         }
     }
@@ -235,23 +279,33 @@ impl UdpTracker {
                 .map_err(|e| UdpTrackerError::Network(e.to_string()))?;
 
             let mut buf = vec![0u8; 4096];
-            match timeout(
-                Duration::min(delay, remaining),
-                self.socket.recv_from(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok((n, _))) => {
-                    return parse_announce_response(&buf[..n], transaction_id);
+            let attempt_deadline = Instant::now() + Duration::min(delay, remaining);
+            loop {
+                let wait = attempt_deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break;
                 }
-                Ok(Err(e)) => return Err(UdpTrackerError::Network(e.to_string())),
-                Err(_) => {
-                    delay *= 2;
-                    if delay > Duration::from_secs(5) {
-                        delay = Duration::from_secs(5);
+                match timeout(wait, self.socket.recv_from(&mut buf)).await {
+                    Ok(Ok((n, from))) => {
+                        if !from_tracker(from, tracker_addr) {
+                            continue;
+                        }
+                        if !response_tid_matches(&buf[..n], transaction_id) {
+                            continue;
+                        }
+                        return parse_announce_response_for_family(
+                            &buf[..n],
+                            transaction_id,
+                            canonical_endpoint(tracker_addr).is_ipv6(),
+                        );
                     }
-                    continue;
+                    Ok(Err(e)) => return Err(UdpTrackerError::Network(e.to_string())),
+                    Err(_) => break,
                 }
+            }
+            delay *= 2;
+            if delay > Duration::from_secs(5) {
+                delay = Duration::from_secs(5);
             }
         }
     }
@@ -329,9 +383,22 @@ fn build_announce_packet(
 /// 解析 announce 响应。
 /// 格式：[action(4)][transaction_id(4)][interval(4)][leechers(4)][seeders(4)]
 ///       [peers: 6 bytes each (4 IP + 2 port)]
+#[allow(dead_code)]
 fn parse_announce_response(
     data: &[u8],
     expected_tid: u32,
+) -> Result<UdpTrackerResponse, UdpTrackerError> {
+    parse_announce_response_for_family(data, expected_tid, false)
+}
+
+/// 解析 announce 响应，按 tracker 地址族选择 compact peers 长度
+/// （BEP 15：IPv4 tracker 返回 6 字节/条，IPv6 tracker 返回 18 字节/条）。
+/// 旧实现一律按 6 字节解析，IPv6 tracker 返回的 18 字节 IPv6 compact
+/// 会被拆成 3 个伪造 IPv4 peer（全是垃圾地址，浪费拨号名额）。
+fn parse_announce_response_for_family(
+    data: &[u8],
+    expected_tid: u32,
+    ipv6: bool,
 ) -> Result<UdpTrackerResponse, UdpTrackerError> {
     if data.len() < 20 {
         return Err(UdpTrackerError::Protocol("announce 响应过短".into()));
@@ -358,7 +425,11 @@ fn parse_announce_response(
     let leechers = u32::from_be_bytes(data[12..16].try_into().unwrap());
     let seeders = u32::from_be_bytes(data[16..20].try_into().unwrap());
 
-    let peers = parse_compact_peers(&data[20..]);
+    let peers = if ipv6 {
+        parse_compact_peers_for_family(&data[20..], true)
+    } else {
+        parse_compact_peers(&data[20..])
+    };
 
     Ok(UdpTrackerResponse {
         interval,
@@ -369,12 +440,42 @@ fn parse_announce_response(
 }
 
 /// 解析 compact peer 列表：每 6 字节 = 4 IP + 2 port (BE)。
+/// 端口 0 的条目非法（永远连不上），直接丢弃。
 fn parse_compact_peers(data: &[u8]) -> Vec<SocketAddr> {
     let mut peers = Vec::with_capacity(data.len() / 6);
     for chunk in data.chunks_exact(6) {
         let ip = [chunk[0], chunk[1], chunk[2], chunk[3]];
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-        peers.push(SocketAddr::from((ip, port)));
+        // 端口 0 与 0.0.0.0/8（"本网络"保留段，含 0.0.0.0/0.0.0.1）都不是
+        // 可连接节点（坏数据/填充），直接丢弃
+        if port != 0 && ip[0] != 0 {
+            peers.push(SocketAddr::from((ip, port)));
+        }
+    }
+    peers
+}
+
+/// 按地址族解析 BEP 15 compact peers：IPv4 6 字节/条；IPv6 18 字节/条
+/// （16 字节 IPv6 + 2 字节端口）。IPv6 模式下若对端实际回了 IPv4 格式
+/// （长度不是 18 的倍数但为 6 的倍数），兼容回退按 IPv4 解析。
+fn parse_compact_peers_for_family(data: &[u8], ipv6: bool) -> Vec<SocketAddr> {
+    if !ipv6 {
+        return parse_compact_peers(data);
+    }
+    if data.len() % 18 != 0 && data.len() % 6 == 0 {
+        return parse_compact_peers(data);
+    }
+    let mut peers = Vec::with_capacity(data.len() / 18);
+    for chunk in data.chunks_exact(18) {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&chunk[..16]);
+        let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+        if port != 0 && octets != [0u8; 16] {
+            peers.push(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(octets)),
+                port,
+            ));
+        }
     }
     peers
 }
@@ -521,6 +622,46 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].port(), 6881);
         assert_eq!(peers[1].port(), 51413);
+    }
+
+    #[test]
+    fn ipv6_tracker_announce_parses_18_byte_peers() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        buf.extend_from_slice(&0x11223344u32.to_be_bytes());
+        buf.extend_from_slice(&900u32.to_be_bytes());
+        buf.extend_from_slice(&7u32.to_be_bytes());
+        buf.extend_from_slice(&8u32.to_be_bytes());
+        buf.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        buf.extend_from_slice(&51413u16.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 18]); // 端口 0：丢弃
+        let resp =
+            parse_announce_response_for_family(&buf, 0x11223344, true).unwrap();
+        assert_eq!(resp.seeders, 8);
+        assert_eq!(resp.peers.len(), 1);
+        assert_eq!(
+            resp.peers[0],
+            "[2001:db8::1]:51413".parse::<SocketAddr>().unwrap()
+        );
+        // IPv4 tracker 视角（仅兼容真实 IPv4 响应）与 IPv6 解析互不影响
+        let v4 = parse_announce_response_for_family(&buf, 0x11223344, false).unwrap();
+        assert!(v4.peers.iter().all(|p| p.is_ipv4()));
+        assert_ne!(v4.peers.len(), resp.peers.len(), "v4={:?} v6={:?}", v4.peers, resp.peers);
+    }
+
+    #[test]
+    fn udp_compact_skips_zero_port_and_canonicalizes_source() {
+        let peers = parse_compact_peers(&[1, 2, 3, 4, 0, 0]);
+        assert!(peers.is_empty());
+        let tracker: SocketAddr = "203.0.113.5:6969".parse().unwrap();
+        let reply: SocketAddr = "[::ffff:203.0.113.5]:6969".parse().unwrap();
+        assert!(from_tracker(reply, tracker));
+        assert!(!from_tracker("203.0.113.6:6969".parse().unwrap(), tracker));
+        let mut pkt = vec![0u8; 16];
+        pkt[4..8].copy_from_slice(&7u32.to_be_bytes());
+        assert!(response_tid_matches(&pkt, 7));
+        assert!(!response_tid_matches(&pkt, 8));
+        assert!(!response_tid_matches(&pkt[..4], 7));
     }
 
     /// 模拟 UDP tracker 服务器测试。

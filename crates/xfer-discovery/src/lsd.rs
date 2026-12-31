@@ -248,7 +248,8 @@ fn parse_announce_message(
         return None;
     }
 
-    port
+    // 端口 0 不可连接（恶意/畸形消息占位），直接拒绝。
+    port.filter(|&p| p != 0)
 }
 
 #[cfg(test)]

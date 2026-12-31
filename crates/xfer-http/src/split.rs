@@ -1985,6 +1985,28 @@ async fn run_segment(
             "Range 请求被忽略 (HTTP {status})"
         )));
     }
+    if status.as_u16() == 206 {
+        // 206 的 Content-Range 起点必须等于本次请求的 from：错位的
+        // 响应会被按 (from + sent) 写进本段位置，造成静默数据损坏。
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok());
+        let Some(cr) = cr else {
+            return Err(HttpError::Protocol("206 响应缺少 Content-Range".into()));
+        };
+        match crate::content_range_start(cr) {
+            Some(start) if start == from => {}
+            Some(start) => {
+                return Err(HttpError::Protocol(format!(
+                    "Content-Range 起始偏移 {start} 与请求段起点 {from} 不符（{cr}）"
+                )));
+            }
+            None => {
+                return Err(HttpError::Protocol(format!("Content-Range 格式非法: {cr}")));
+            }
+        }
+    }
 
     let mut stream = resp.bytes_stream();
     let mut sent: u64 = 0;

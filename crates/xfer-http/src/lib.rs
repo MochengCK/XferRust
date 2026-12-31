@@ -706,6 +706,29 @@ pub async fn download_with(
             return Err(HttpError::Http(status.as_u16()));
         }
         let partial = status.as_u16() == 206;
+        if partial {
+            // 206 必须从我们请求的偏移开始：若服务器回了错误的区间（例如
+            // 忽略 Range 却仍标 206，或回了 0 起始的整段），直接写进
+            // sink 当前位置会把错误字节覆盖到续传文件中间，造成静默损坏。
+            let cr = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok());
+            let Some(cr) = cr else {
+                return Err(HttpError::Protocol("206 响应缺少 Content-Range".into()));
+            };
+            match content_range_start(cr) {
+                Some(start) if start == pos => {}
+                Some(start) => {
+                    return Err(HttpError::Protocol(format!(
+                        "Content-Range 起始偏移 {start} 与请求偏移 {pos} 不符（{cr}）"
+                    )));
+                }
+                None => {
+                    return Err(HttpError::Protocol(format!("Content-Range 格式非法: {cr}")));
+                }
+            }
+        }
         if total_len.is_none() {
             total_len = if partial {
                 resp.headers()
@@ -897,6 +920,22 @@ fn total_from_content_range(value: &str) -> Option<u64> {
         .and_then(|s| s.parse().ok())
 }
 
+/// 解析 `Content-Range: bytes <start>-<end>/<total>` 的起始偏移。
+///
+/// 严格要求 `bytes ` 前缀与合法 `start-end` 数字区间，格式异常返回 None；
+/// 供 206 响应校验起始偏移必须等于本次请求的 Range 起点。
+fn content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, _total) = rest.split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    Some(start)
+}
+
 /// 解析 `Content-Disposition` 中的文件名（`filename*` 优先于 `filename`）。
 fn filename_from_content_disposition(cd: &str) -> Option<String> {
     let mut plain = None;
@@ -948,7 +987,13 @@ fn sanitize_filename(name: &str) -> Option<String> {
 }
 
 fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    // 按字节比较 ASCII 前缀，不能直接 `&s[..prefix.len()]`：Content-Disposition
+    // 的值来自对端，前面是多字节 UTF-8 字符时按字节切片会落在字符中间 panic。
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix.len()
+        && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        // ASCII 前缀逐字节匹配成功，prefix.len() 必为字符边界
         Some(&s[prefix.len()..])
     } else {
         None
@@ -1047,6 +1092,24 @@ mod tests {
         assert_eq!(total_from_content_range("bytes 0-1/12345"), Some(12345));
         assert_eq!(total_from_content_range("bytes 100-199/*"), None);
         assert_eq!(total_from_content_range("garbage"), None);
+        // 206 校验用的起始偏移解析：严格格式、拒绝倒置区间
+        assert_eq!(content_range_start("bytes 0-1/12345"), Some(0));
+        assert_eq!(content_range_start("bytes 4096-8191/12345"), Some(4096));
+        assert_eq!(content_range_start("bytes 4096-8191/*"), Some(4096));
+        assert_eq!(content_range_start("bytes 10-5/123"), None);
+        assert_eq!(content_range_start("items 0-1/10"), None);
+        assert_eq!(content_range_start("bytes 0-1"), None);
+        assert_eq!(content_range_start("garbage"), None);
+    }
+
+    #[test]
+    fn content_disposition_strip_ci_handles_multibyte_prefix() {
+        // 回归：非 ASCII 片段长度不短于 ASCII 前缀时，旧实现按字节切片会 panic
+        assert_eq!(strip_ci("中文中文中文", "filename="), None);
+        assert_eq!(
+            filename_from_content_disposition("attachment; 中文参数名=值; filename=\"ok.zip\""),
+            Some("ok.zip".into())
+        );
     }
 
     /// 端到端：本地 axum 服务，验证 206 续传与 200 重启语义。

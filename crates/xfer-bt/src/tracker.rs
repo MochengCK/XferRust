@@ -66,8 +66,7 @@ pub async fn announce(
         query.push_str("&event=");
         query.push_str(ev);
     }
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let full = format!("{url}{sep}{query}");
+    let full = build_announce_url(url, &query);
     let ua = format!("XferRust/{}", xfer_types::ENGINE_VERSION);
     let mut resp = client
         .get(&full)
@@ -107,6 +106,23 @@ pub async fn announce(
     parse_response(&body)
 }
 
+/// 把 query 拼到 announce URL 上。
+///
+/// fragment 必须排在 query 之后；直接往整条 URL 末尾接参数会把查询塞进
+/// `#fragment`，tracker 根本收不到 info_hash。URL 已带 query 时用 `&` 接，
+/// 不能拼出两个 `?`。
+fn build_announce_url(url: &str, query: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(f) => format!("{base}{sep}{query}#{f}"),
+        None => format!("{base}{sep}{query}"),
+    }
+}
+
 fn parse_response(body: &[u8]) -> Result<AnnounceResponse, String> {
     let v = decode(body).map_err(|e| format!("announce 响应 bencode 解析失败: {e}"))?;
     let d = v
@@ -138,37 +154,45 @@ fn parse_response(body: &[u8]) -> Result<AnnounceResponse, String> {
 
     match d.get(b"peers".as_slice()) {
         Some(Value::Bytes(b)) => out.peers = parse_compact(b)?,
-        Some(Value::List(items)) => {
-            for it in items {
-                let Some(pd) = it.as_dict() else {
-                    continue;
-                };
-                let Some(ip) = pd.get(b"ip".as_slice()).and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(port) = pd.get(b"port".as_slice()).and_then(Value::as_int) else {
-                    continue;
-                };
-                if !(0..=65535).contains(&port) {
-                    continue;
-                }
-                // 非 compact 的 ip 是裸字面量（IPv6 不带方括号）。拼成
-                // "ip:port" 再 parse 对 IPv6 必然失败——"2a02:2479:44:8f00::1:6965"
-                // 会被当成合法的 8 组 IPv6 地址（端口被吞进地址），于是整条
-                // IPv6 peer 被静默丢弃。Ubuntu tracker 对 IPv6 源返回的正是
-                // 非 compact 字典列表，丢弃它等于丢掉全部公网 IPv6 seeder。
-                if let Ok(ip) = ip.parse::<IpAddr>() {
-                    out.peers.push(SocketAddr::new(ip, port as u16));
-                }
-            }
-        }
+        Some(Value::List(items)) => parse_peer_list(items, &mut out.peers),
         _ => {} // 无 peers 字段
     }
-    // BEP 32：部分 tracker 用独立字段 peers6（18 字节/条 compact）返回 IPv6 peer
-    if let Some(Value::Bytes(b)) = d.get(b"peers6".as_slice()) {
-        out.peers.extend(parse_compact6(b));
+    // BEP 32：部分 tracker 用独立字段 peers6（18 字节/条 compact）返回 IPv6 peer；
+    // 也有 tracker 无视 compact 回成字典列表，两种形态都要接住。
+    match d.get(b"peers6".as_slice()) {
+        Some(Value::Bytes(b)) => out.peers.extend(parse_compact6(b)),
+        Some(Value::List(items)) => parse_peer_list(items, &mut out.peers),
+        _ => {}
     }
     Ok(out)
+}
+
+/// 非 compact 的 `list of dict`（`ip`/`port`）形态。
+fn parse_peer_list(items: &[Value], out: &mut Vec<SocketAddr>) {
+    for it in items {
+        let Some(pd) = it.as_dict() else {
+            continue;
+        };
+        let Some(ip) = pd.get(b"ip".as_slice()).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(port) = pd.get(b"port".as_slice()).and_then(Value::as_int) else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        // 非 compact 的 ip 是裸字面量（IPv6 不带方括号）。拼成
+        // "ip:port" 再 parse 对 IPv6 必然失败——"2a02:2479:44:8f00::1:6965"
+        // 会被当成合法的 8 组 IPv6 地址（端口被吞进地址），于是整条
+        // IPv6 peer 被静默丢弃。Ubuntu tracker 对 IPv6 源返回的正是
+        // 非 compact 字典列表，丢弃它等于丢掉全部公网 IPv6 seeder。
+        if let Ok(ip) = ip.parse::<IpAddr>() {
+            if !ip.is_unspecified() {
+                out.push(SocketAddr::new(ip, port as u16));
+            }
+        }
+    }
 }
 
 /// compact peers：每 6 字节 = 4 字节 IP + 2 字节端口（BE）。
@@ -187,6 +211,10 @@ fn parse_compact(b: &[u8]) -> Result<Vec<SocketAddr>, String> {
     for c in b.chunks_exact(6) {
         let ip = [c[0], c[1], c[2], c[3]];
         let port = u16::from_be_bytes([c[4], c[5]]);
+        // 端口 0 与 0.0.0.0/8 是不可拨号的占位条目，提前去掉省得污染候选池。
+        if port == 0 || ip[0] == 0 {
+            continue;
+        }
         out.push(SocketAddr::from((ip, port)));
     }
     Ok(out)
@@ -206,8 +234,9 @@ fn parse_compact6(b: &[u8]) -> Vec<SocketAddr> {
         let mut ip = [0u8; 16];
         ip.copy_from_slice(&c[..16]);
         let port = u16::from_be_bytes([c[16], c[17]]);
-        if port != 0 {
-            out.push(SocketAddr::from((Ipv6Addr::from(ip), port)));
+        let addr = Ipv6Addr::from(ip);
+        if port != 0 && !addr.is_unspecified() {
+            out.push(SocketAddr::from((addr, port)));
         }
     }
     out
@@ -399,4 +428,64 @@ mod tests {
         assert_eq!(percent_encode(&[0x00]), "%00");
         assert_eq!(percent_encode(&[0xFF, 0xAB]), "%FF%AB");
     }
+    #[test]
+    fn announce_query_goes_before_url_fragment() {
+        assert_eq!(
+            build_announce_url("http://tracker.example/announce?pass=x#frag", "info_hash=X"),
+            "http://tracker.example/announce?pass=x&info_hash=X#frag"
+        );
+        assert_eq!(
+            build_announce_url("http://tracker.example/announce", "info_hash=X"),
+            "http://tracker.example/announce?info_hash=X"
+        );
+        assert_eq!(
+            build_announce_url("http://tracker.example/announce#frag", "info_hash=X"),
+            "http://tracker.example/announce?info_hash=X#frag"
+        );
+    }
+
+    #[test]
+    fn compact_and_list_peers_drop_unusable_entries() {
+        // 0.0.0.0/8 与端口 0 都要丢弃
+        let raw = [
+            0, 0, 0, 0, 0x1A, 0xE1,
+            10, 1, 2, 3, 0, 0,
+            10, 1, 2, 4, 0x1A, 0xE1,
+        ];
+        assert_eq!(parse_compact(&raw).unwrap(), vec!["10.1.2.4:6881".parse().unwrap()]);
+
+        use std::collections::BTreeMap;
+        use xfer_bencode::{bytes, dict, encode, int, list};
+        // peers6 以非 compact 字典列表返回时也要能解析出来
+        let entry = |ip: &str, port: i64| {
+            dict(BTreeMap::from([
+                (b"ip".to_vec(), bytes(ip.to_string())),
+                (b"port".to_vec(), int(port)),
+            ]))
+        };
+        let v = dict(BTreeMap::from([
+            (b"interval".to_vec(), int(1800)),
+            (
+                b"peers".to_vec(),
+                list(vec![
+                    entry("10.0.0.1", 0),
+                    entry("0.0.0.0", 6881),
+                    entry("10.0.0.2", 6881),
+                ]),
+            ),
+            (
+                b"peers6".to_vec(),
+                list(vec![entry("2001:db8::1", 6881), entry("::", 6881)]),
+            ),
+        ]));
+        let r = parse_response(&encode(&v)).unwrap();
+        assert_eq!(
+            r.peers,
+            vec![
+                "10.0.0.2:6881".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::1]:6881".parse().unwrap(),
+            ]
+        );
+    }
+
 }

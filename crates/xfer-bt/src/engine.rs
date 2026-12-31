@@ -273,6 +273,18 @@ fn requests_timed_out(in_flight: usize, idle: Duration) -> bool {
     in_flight > 0 && idle > REQUEST_TIMEOUT
 }
 
+/// 校验收到的 Piece 响应长度是否与请求块完全一致（BEP 3 固定分块）。
+///
+/// 对端可以只回请求的一部分或回超长块；旧实现不做校验，畸形块会被
+/// 写进邻近偏移或计入已收块数，轻则整片哈希失败反复重下，重则覆盖
+/// 正常数据。这里要求 `begin` 落在合法块边界且长度恰为最后一块的预期值。
+fn expected_block_len(piece_len: u32, begin: u32) -> Option<u32> {
+    if begin >= piece_len || begin % BLOCK_SIZE != 0 {
+        return None;
+    }
+    Some((piece_len - begin).min(BLOCK_SIZE))
+}
+
 /// 被 choke 的对端还能保留片归属多久（见 [`CHOKE_GRACE`] / [`CHOKE_GRACE_TAIL`]）。
 /// 实际 announce 间隔（秒）的纯算法。
 ///
@@ -1242,6 +1254,10 @@ pub struct TorrentEngine {
     peer_id: PeerId,
     /// 固定的 info_hash（磁力模式来自链接解析；.torrent 模式来自元信息）。
     info_hash: [u8; 20],
+    /// BEP 27 私有种子标记：一旦为真，禁止 DHT / PEX / LSD。
+    /// 磁力链接在元数据到手前不知道是否私有，安装元数据时若发现 private=1
+    /// 会置位本标记并关闭已经启动的 DHT、停用 PEX/LSD。
+    private_torrent: AtomicBool,
     /// 实际监听端口（spawn_listener 后从 bind 获取，0 = 未监听）。
     actual_listen_port: std::sync::atomic::AtomicU16,
     /// 文件存储（元数据就绪前为 None）。
@@ -1489,6 +1505,7 @@ impl TorrentEngine {
         let sched_cfg = scheduler_config(&config);
         let encryption_code = config.encryption.code();
         let protocol_code = config.bt_protocol.code();
+        let private_init = meta.info.private;
         let engine = Arc::new(Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
@@ -1500,6 +1517,7 @@ impl TorrentEngine {
             config,
             peer_id,
             info_hash,
+            private_torrent: AtomicBool::new(private_init),
             actual_listen_port: std::sync::atomic::AtomicU16::new(0),
             store: Mutex::new(Some(store)),
             verified_bitfield: Mutex::new(verified_bitfield),
@@ -1583,6 +1601,7 @@ impl TorrentEngine {
             config,
             peer_id,
             info_hash,
+            private_torrent: AtomicBool::new(false),
             actual_listen_port: std::sync::atomic::AtomicU16::new(0),
             store: Mutex::new(None),
             verified_bitfield: Mutex::new(Vec::new()),
@@ -1644,6 +1663,33 @@ impl TorrentEngine {
         Ok(engine)
     }
 
+    /// BEP 27：私有种子禁止 DHT / PEX / LSD。
+    pub fn is_private_torrent(&self) -> bool {
+        self.private_torrent.load(Ordering::SeqCst)
+    }
+
+    /// 当前是否允许 PEX（全局开关 && 非私有种子）。
+    fn pex_enabled(&self) -> bool {
+        self.config.enable_pex && !self.is_private_torrent()
+    }
+
+    /// 合并静态 + 动态 announce 列表：去掉 ws/wss（本引擎不走 websocket tracker）、
+    /// 去重并保持原顺序。不去重时同一 URL 可能出现在 announce-urls /
+    /// announce-list 多档里，每轮都会对同一个 tracker 重复 announce。
+    fn merged_announce_urls(static_urls: &[String], dynamic: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for url in static_urls.iter().chain(dynamic.iter()) {
+            if url.starts_with("ws://") || url.starts_with("wss://") {
+                continue;
+            }
+            if seen.insert(url.as_str()) {
+                out.push(url.clone());
+            }
+        }
+        out
+    }
+
     /// 元数据是否已就绪。
     pub fn has_metadata(&self) -> bool {
         self.meta.read().unwrap().is_some()
@@ -1654,6 +1700,16 @@ impl TorrentEngine {
         // 校验 info_hash 与磁力链接一致
         if meta.info_hash != self.info_hash {
             return Err("元数据 info_hash 与磁力链接不一致".into());
+        }
+        // BEP 27：磁力链接在拿到元数据前不知道 private 标记。若这里发现是
+        // 私有种子，立刻停掉此前启动的 DHT，并让 PEX/LSD 在后续路径失效
+        // （PEX 是否声明/收发由 pex_enabled() 实时判断）。
+        if meta.info.private {
+            self.private_torrent.store(true, Ordering::SeqCst);
+            if let Some(dht) = self.dht.lock().unwrap().take() {
+                dht.shutdown();
+                tracing::info!("私有种子：已关闭 DHT / PEX / LSD");
+            }
         }
         let files: Vec<(Vec<String>, u64)> = meta
             .info
@@ -1925,6 +1981,16 @@ impl TorrentEngine {
     pub fn set_playhead(&self, offset: Option<u64>) {
         self.playhead
             .store(offset.unwrap_or(u64::MAX), Ordering::Relaxed);
+        if let Some(offset) = offset {
+            // 边下边播：之前完成的片可能还在写回缓存里（磁盘上仍是零），
+            // 媒体引擎用独立句柄读文件会读到空洞；开始播放时立即刷出。
+            let mut guard = self.store.lock().unwrap();
+            if let Some(store) = guard.as_mut() {
+                if let Err(e) = store.flush_write_cache() {
+                    tracing::warn!(error = %e, "播放头激活：刷出写回缓存失败");
+                }
+            }
+        }
     }
 
     /// 存储句柄是否覆盖给定文件选择（热切换可行性检查）。
@@ -2122,9 +2188,15 @@ impl TorrentEngine {
             let mut iv = tokio::time::interval(LSD_ANNOUNCE_INTERVAL);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                if engine.is_private_torrent() {
+                    break; // 元数据确认私有后停止 LSD
+                }
                 tokio::select! {
                     _ = engine.shutdown.cancelled() => break,
                     _ = iv.tick() => {
+                        if engine.is_private_torrent() {
+                            break;
+                        }
                         if let Err(e) = lsd.announce(&info_hash).await {
                             tracing::debug!(error = %e, "LSD announce 失败");
                             continue;
@@ -2135,6 +2207,9 @@ impl TorrentEngine {
                             found = lsd.listen(&info_hash, LSD_LISTEN_TIMEOUT) => found,
                         };
                         if !found.is_empty() {
+                            if engine.is_private_torrent() {
+                                break; // 私有种子：已发现的本地 peer 也不能入池
+                            }
                             tracing::debug!(count = found.len(), "LSD 发现本地 peer");
                             engine.add_peers(found, PeerSource::Lsd).await;
                         }
@@ -2218,7 +2293,7 @@ impl TorrentEngine {
             self.spawn_port_mapping();
         }
         // LSD 本地发现（BEP 14）
-        if self.config.enable_lpd {
+        if self.config.enable_lpd && !self.is_private_torrent() {
             self.spawn_lsd();
         }
 
@@ -2226,7 +2301,7 @@ impl TorrentEngine {
         // 避免多任务共享同一 dht-listen-port 时后续任务整个失去 DHT。
         // enable-dht6（BEP 32）：绑定双栈 socket + v6 bootstrap；机器无
         // IPv6 栈导致绑定失败时自动回退纯 IPv4，不影响 DHT 主功能。
-        let dht = if self.config.enable_dht {
+        let dht = if self.config.enable_dht && !self.is_private_torrent() {
             let mut attempted = self.start_dht(self.config.dht_port).await;
             if attempted.is_err() && self.config.dht_port != 0 {
                 tracing::warn!(
@@ -2242,7 +2317,7 @@ impl TorrentEngine {
                     tracing::info!("DHT 已启动，后台 bootstrap");
                     let dht_clone = dht.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = dht_clone.bootstrap().await {
+                        if let Err(e) = dht_clone.ensure_bootstrapped().await {
                             tracing::warn!(error = %e, "DHT bootstrap 失败");
                         }
                     });
@@ -2391,7 +2466,7 @@ impl TorrentEngine {
                     }
                     // DHT get_peers 重试（无 peer 2s/5s、少量 peer 10s、充足 120s）
                     if let Some(dht) = &dht {
-                        let active = self.peers.read().unwrap().len();
+                        let active = self.active_peer_count();
                         let cold = self.cold_start_at.elapsed() < COLD_START_WINDOW;
                         let dht_interval = if active == 0 {
                             if cold { 2 } else { 5 }
@@ -2471,7 +2546,7 @@ impl TorrentEngine {
             }
             self.connect_pending().await;
             if let Some(dht) = self.dht.lock().unwrap().clone() {
-                let active = self.peers.read().unwrap().len();
+                let active = self.active_peer_count();
                 // 无 peer 时 2s 一轮，有少量 peer 时 5s，足够多后放慢
                 let interval = if active == 0 { 2 } else if active < 5 { 5 } else { 30 };
                 if last_dht.elapsed() >= Duration::from_secs(interval) {
@@ -2516,6 +2591,34 @@ impl TorrentEngine {
     /// 冷启动首轮必须尽量拿全 peer 池，只取第一个 tracker 会显著缩小候选集。
     ///
     /// 所有 tracker 请求并发发送，总体超时 15 秒，避免串行等待不可用的 tracker 阻塞主循环。
+    /// 继续接收并处理已脱离主聚合流程的后台 tracker 结果（补充节点与状态统计）。
+    async fn drain_tracker_results(
+        self: Arc<Self>,
+        mut join_set: tokio::task::JoinSet<
+            Result<(String, AnnounceResponse), (String, String)>,
+        >,
+    ) {
+        while let Some(task_result) = join_set.join_next().await {
+            match task_result {
+                Ok(Ok((url, r))) => {
+                    if r.failure.is_none() {
+                        self.record_tracker_success(&url, &r);
+                    } else {
+                        tracing::warn!(reason = %r.failure.clone().unwrap_or_default(), "tracker 拒绝");
+                        self.record_tracker_failure(&url, r.failure);
+                    }
+                }
+                Ok(Err((url, e))) => {
+                    tracing::warn!(url, error = %e, "tracker announce 失败");
+                    self.record_tracker_failure(&url, Some(e));
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "tracker announce 任务异常");
+                }
+            }
+        }
+    }
+
     async fn announce_all(self: &Arc<Self>, event: Option<&str>) -> Option<AnnounceResponse> {
         let done = self.done_bytes.load(Ordering::Relaxed);
         let left = self
@@ -2527,18 +2630,13 @@ impl TorrentEngine {
         let first_only = matches!(event, Some("stopped") | Some("completed"));
         let mut all_peers: Vec<SocketAddr> = Vec::new();
         let mut best_interval: u64 = 0;
+        let mut best_min_interval: u64 = 0;
         let mut any_success = false;
 
         // 并发 HTTP tracker announce：静态配置 + 运行时动态注入（合并去重）
         let http_urls: Vec<String> = {
             let dyn_list = self.dynamic_announces.lock().unwrap();
-            self.config
-                .announce_urls
-                .iter()
-                .filter(|url| !url.starts_with("wss://") && !url.starts_with("ws://"))
-                .chain(dyn_list.http.iter())
-                .cloned()
-                .collect()
+            Self::merged_announce_urls(&self.config.announce_urls, &dyn_list.http)
         };
 
         // 并发 announce 全部 tracker（HTTP + UDP 同一 JoinSet，总超时 15 秒）。
@@ -2619,12 +2717,7 @@ impl TorrentEngine {
         // 静态配置 + 运行时动态注入
         let udp_urls: Vec<String> = {
             let dyn_list = self.dynamic_announces.lock().unwrap();
-            self.config
-                .udp_announce_urls
-                .iter()
-                .chain(dyn_list.udp.iter())
-                .cloned()
-                .collect()
+            Self::merged_announce_urls(&self.config.udp_announce_urls, &dyn_list.udp)
         };
         for url in &udp_urls {
             let url = url.clone();
@@ -2693,7 +2786,15 @@ impl TorrentEngine {
             let deadline = match (agg_deadline, overall_deadline) {
                 (Some(agg), overall) => {
                     if tokio::time::Instant::now() >= agg && any_success {
-                        break; // 首轮 3s 窗口已过且有成功响应 → 带已收集 peers 返回
+                        // 首轮 3s 窗口已过且有成功响应 → 带已收集 peers 返回。
+                        // 其余仍在途的 tracker 不能随 JoinSet drop 被取消：慢
+                        // tracker 往往响应里节点最多，取消它们等于白等冷启动。
+                        // 转入后台继续收尾（任务内部已在返回前 add_peers）。
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            engine.drain_tracker_results(join_set).await;
+                        });
+                        break;
                     }
                     agg.min(overall)
                 }
@@ -2709,18 +2810,21 @@ impl TorrentEngine {
                                 "tracker announce 成功"
                             );
                             self.record_tracker_success(&url, &r);
-                            self.last_interval
-                                .store(r.interval.max(1), Ordering::Relaxed);
-                            // tracker 声明的最小间隔（**取各 tracker 的最大值**，
-                            // 保守取向：多 tracker 时只要有一个明确要求低频，
-                            // 就整体降频，宁可少要几轮候选也不冒被封的风险）。
-                            self.last_min_interval
-                                .fetch_max(r.min_interval.unwrap_or(0), Ordering::Relaxed);
+                            // tracker 间隔与 min interval 统一在整轮结束后取
+                            // 所有成功 tracker 的最大值再写入：逐个写入会被最后
+                            // 到达的响应覆盖，短 interval 的公共 tracker 会让私有
+                            // tracker 也被高频打点（有被封风险）。
                             if r.interval > best_interval {
                                 best_interval = r.interval;
                             }
+                            best_min_interval =
+                                best_min_interval.max(r.min_interval.unwrap_or(0));
                             any_success = true;
                             if first_only {
+                                self.last_interval
+                                    .store(r.interval.max(1), Ordering::Relaxed);
+                                self.last_min_interval
+                                    .store(r.min_interval.unwrap_or(0), Ordering::Relaxed);
                                 return Some(r);
                             }
                             all_peers.extend(r.peers);
@@ -2738,17 +2842,28 @@ impl TorrentEngine {
                     }
                 },
                 Ok(None) => break, // JoinSet 已空
-                Err(_) => break,   // 超时，剩余请求由 JoinSet drop 自动取消
+                Err(_) => {
+                    // 整体超时：不取消剩余 tracker，转后台继续收尾
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        engine.drain_tracker_results(join_set).await;
+                    });
+                    break;
+                }
             }
         }
 
         if any_success {
+            self.last_interval
+                .store(best_interval.max(1), Ordering::Relaxed);
+            self.last_min_interval
+                .store(best_min_interval, Ordering::Relaxed);
             // 去重
             all_peers.sort();
             all_peers.dedup();
             Some(AnnounceResponse {
                 interval: best_interval.max(1),
-                min_interval: None,
+                min_interval: (best_min_interval > 0).then_some(best_min_interval),
                 peers: all_peers,
                 failure: None,
                 complete: None,
@@ -2761,6 +2876,9 @@ impl TorrentEngine {
 
     /// 后台发起一次 DHT get_peers；上一轮未结束时跳过（防查询叠加）。
     fn spawn_dht_lookup(self: &Arc<Self>, dht: &Arc<Dht>) {
+        if self.is_private_torrent() {
+            return;
+        }
         if self.dht_lookup_busy.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -2775,9 +2893,15 @@ impl TorrentEngine {
 
     /// 通过 DHT get_peers 获取 peer 列表。
     async fn dht_get_peers(&self, dht: &Arc<Dht>) {
+        if self.is_private_torrent() {
+            return;
+        }
         let info_hash = InfoHash::from_bytes(&self.info_hash);
         match dht.get_peers(info_hash).await {
             Ok(result) => {
+                if self.is_private_torrent() {
+                    return;
+                }
                 if !result.peers.is_empty() {
                     tracing::info!(peers = result.peers.len(), "DHT get_peers 返回 peer");
                     self.add_peers(result.peers, PeerSource::Dht).await;
@@ -2882,13 +3006,33 @@ impl TorrentEngine {
         stats
     }
 
+    /// 已完成握手且仍存活的 peer 数。
+    ///
+    /// peers 表同时容纳拨号中/等待超时的条目（没有 peer_id），它们随时可能
+    /// 消失。发现节奏若按表长判断，几十个连不上的死地址会让引擎误以为
+    /// 「已经有足够多节点」，把 tracker/DHT 补节点间隔拖到 120s 甚至 5 分钟，
+    /// 新节点进不来、速度自然上不去。这里只数真正握手成功且未被注销的连接。
+    fn active_peer_count(&self) -> usize {
+        self.peers
+            .read()
+            .unwrap()
+            .values()
+            .filter(|c| {
+                if c.kill.is_cancelled() {
+                    return false;
+                }
+                c.state.lock().unwrap().peer_id.is_some()
+            })
+            .count()
+    }
+
     /// 当前实际使用的 announce 间隔（秒）。
     ///
     /// 主循环的触发条件与 tracker 面板的「下次连接」必须共用这一份算法：
     /// 两处各写一份的话，界面倒计时会和真实调度各说各话。
     fn effective_announce_interval(&self) -> u64 {
         announce_interval_secs(
-            self.peers.read().unwrap().len(),
+            self.active_peer_count(),
             self.cold_start_at.elapsed() < COLD_START_WINDOW,
             self.last_interval.load(Ordering::Relaxed),
             self.last_min_interval.load(Ordering::Relaxed),
@@ -2907,23 +3051,13 @@ impl TorrentEngine {
         let uploaded = self.uploaded_bytes.load(Ordering::Relaxed);
         let urls: Vec<String> = {
             let dyn_list = self.dynamic_announces.lock().unwrap();
-            self.config
-                .announce_urls
-                .iter()
-                .chain(dyn_list.http.iter())
-                .cloned()
-                .collect()
+            Self::merged_announce_urls(&self.config.announce_urls, &dyn_list.http)
         };
         // 原先只拼 HTTP 列表，UDP tracker 收不到 stopped/completed
         // ——部分 tracker 记 incomplete 不释放。与 announce_all 相同的分流逻辑。
         let udp_urls: Vec<String> = {
             let dyn_list = self.dynamic_announces.lock().unwrap();
-            self.config
-                .udp_announce_urls
-                .iter()
-                .chain(dyn_list.udp.iter())
-                .cloned()
-                .collect()
+            Self::merged_announce_urls(&self.config.udp_announce_urls, &dyn_list.udp)
         };
         let udp_event = match event {
             Some("started") => xfer_discovery::udp_tracker::UdpEvent::Started,
@@ -2974,9 +3108,37 @@ impl TorrentEngine {
     /// 本端自己的地址回传给 announce（自连），自连 peer 拥有本端自己的
     /// 空 have 位图，永远无法贡献数据却占用连接槽，还会被调度器当成
     /// "慢节点"引发误判换血。
+    /// 待连接候选池的上限：连接中的 peers 也占资源，pending 只作为候选
+    /// 缓冲区，给足多来源候选空间（tracker + DHT + PEX + LSD 可能同时
+    /// 涌来上百个地址，旧上限 max_peers*2 在冷启动时很容易被一批死地址
+    /// 占满，后续真正有速度的新节点被直接丢弃）。
+    fn pending_pool_limit(&self) -> usize {
+        self.config.max_peers.saturating_mul(4).max(64)
+    }
+
+    /// 是否为明确指向自身的本地监听地址。
+    ///
+    /// 旧实现用「端口 == 本端监听端口」一刀切过滤，会把所有恰好使用
+    /// 同一端口的远端 peer（真实 swarm 中 6881/51413 等默认端口撞端口
+    /// 非常常见）全部误杀，直接掐断节点发现。回环 IP + 同端口必定是
+    /// 本机自己的监听器（同机无法二次绑定），可以安全过滤；其他主机
+    /// 的同端口地址是正常 peer，必须保留。公网/局域网自连回声由握手
+    /// 后 `peer_id == our_id` 检查兜底断开。
+    fn is_own_loopback_listener(&self, addr: &SocketAddr) -> bool {
+        let port = self.actual_listen_port.load(Ordering::Relaxed);
+        port != 0 && addr.port() == port && addr.ip().is_loopback()
+    }
+
     async fn add_peers(&self, addrs: Vec<SocketAddr>, source: PeerSource) {
         let mut fresh: Vec<SocketAddr> = Vec::new();
+        // 失败计数快照：用于满池时淘汰高失败次数的死地址，给新地址腾位。
+        // 快照在 pending 锁外获取，避免与其他路径形成锁顺序反转。
+        let fails_snapshot: HashMap<SocketAddr, u32> = {
+            let fails = self.dial_failures.lock().unwrap();
+            fails.iter().map(|(a, n)| (*a, *n)).collect()
+        };
         {
+            let limit = self.pending_pool_limit();
             let mut pending = self.pending.lock().unwrap();
             for a in addrs {
                 // v4-mapped（`::ffff:a.b.c.d`）统一还原为 IPv4：部分 tracker /
@@ -2985,18 +3147,33 @@ impl TorrentEngine {
                 let a = canonical_peer_addr(a);
                 // 过滤不可路由地址与 0 端口（部分 tracker 会返回，永远连不通）。
                 // 回环地址保留：本机可能有 seed（本地测试/同机部署），
-                // 自连回声由下面的监听端口检查兜底。
+                // 本机同端口监听器由 is_own_loopback_listener 排除。
                 if is_unroutable(&a) || a.port() == 0 {
                     continue;
                 }
-                if a.port() == self.actual_listen_port.load(Ordering::Relaxed) {
+                if self.is_own_loopback_listener(&a) {
                     continue;
-                }
-                if pending.len() >= self.config.max_peers * 2 {
-                    break;
                 }
                 if pending.contains_key(&a) || self.peers.read().unwrap().contains_key(&a) {
                     continue;
+                }
+                if pending.len() >= limit {
+                    // 满池：优先淘汰已经多次拨号失败的 pending 死地址，
+                    // 旧实现直接 break 丢弃新的 tracker/PEX/DHT 候选。
+                    let victim = pending
+                        .iter()
+                        .filter_map(|(pa, _)| {
+                            let n = fails_snapshot.get(pa).copied().unwrap_or(0);
+                            (n > 0).then_some((*pa, n))
+                        })
+                        .max_by_key(|(pa, n)| (*n, *pa))
+                        .map(|(pa, _)| pa);
+                    match victim {
+                        Some(victim) => {
+                            pending.remove(&victim);
+                        }
+                        None => break,
+                    }
                 }
                 pending.insert(a, source);
                 fresh.push(a);
@@ -3012,6 +3189,37 @@ impl TorrentEngine {
             // 新节点入池：立即唤醒主循环/元数据等待，马上拨号（不等 1s tick）
             self.peer_kick.notify_one();
         }
+    }
+
+    /// 从 pending 取出最多 `need` 个候选，优先从未失败过/失败次数少的
+    /// 地址（旧实现按 HashMap 任意顺序 take，死地址可能排在新鲜节点
+    /// 前面占满本轮拨号名额，表现为「tracker 刚返回一堆 peer 却一直
+    /// 连不上/速度上不去」）。封禁与反吸血地址在取之前清除。
+    fn take_pending_candidates(&self, need: usize) -> Vec<(SocketAddr, PeerSource)> {
+        if need == 0 {
+            return Vec::new();
+        }
+        let fails_snapshot: HashMap<SocketAddr, u32> = {
+            let fails = self.dial_failures.lock().unwrap();
+            fails.iter().map(|(a, n)| (*a, *n)).collect()
+        };
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|a, _| !self.is_banned(&a.ip()) && !self.is_antileech_blocked(&a.ip()));
+        let mut candidates: Vec<(SocketAddr, PeerSource, u32)> = pending
+            .iter()
+            .filter(|(a, _)| !is_unroutable(a) && a.port() != 0)
+            .map(|(a, s)| (*a, *s, fails_snapshot.get(a).copied().unwrap_or(0)))
+            .collect();
+        candidates.sort_by_key(|(a, _, fails)| (*fails, *a));
+        let taken: Vec<(SocketAddr, PeerSource)> = candidates
+            .into_iter()
+            .take(need)
+            .map(|(a, s, _)| (a, s))
+            .collect();
+        for (a, _) in &taken {
+            pending.remove(a);
+        }
+        taken
     }
 
     /// 建立新连接直至达到 max_peers（§7.8：30s 连接超时）。
@@ -3037,7 +3245,10 @@ impl TorrentEngine {
         // 候选池本身有 max_peers*2 的上限，不会无限膨胀。
         let cold = self.cold_start_at.elapsed() < COLD_START_WINDOW;
         let cap = if cold {
-            (self.config.max_peers * COLD_START_BURST).max(base_cap)
+            self.config
+                .max_peers
+                .saturating_mul(COLD_START_BURST)
+                .max(base_cap)
         } else {
             base_cap
         };
@@ -3049,22 +3260,12 @@ impl TorrentEngine {
             if need == 0 {
                 return;
             }
-            let mut pending = self.pending.lock().unwrap();
-            // 封禁名单 / 反吸血名单内的地址：直接移除，避免占用连接名额被反复选中
-            pending.retain(|a, _| !self.is_banned(&a.ip()) && !self.is_antileech_blocked(&a.ip()));
-            // 从 pending 中取 need 个（跳过不可路由/0 端口地址）
-            let taken: Vec<(SocketAddr, PeerSource)> = pending
-                .iter()
-                .filter(|(a, _)| !is_unroutable(a) && a.port() != 0)
-                .take(need)
-                .map(|(a, s)| (*a, *s))
-                .collect();
-            for (a, _) in &taken {
-                pending.remove(a);
-            }
+            let taken = self.take_pending_candidates(need);
             for (a, source) in taken {
-                let cell = self.register_peer(a, source);
-                new_peers.push((a, cell));
+                // 期间可能已被入站连接/其他路径登记为活跃 peer：不覆盖旧会话
+                if let Some(cell) = self.try_register_peer(a, source) {
+                    new_peers.push((a, cell));
+                }
             }
         }
         for (addr, cell) in new_peers {
@@ -3081,8 +3282,37 @@ impl TorrentEngine {
         }
     }
 
-    /// 为对端创建共享状态。
+    /// 尝试为对端创建共享状态；若该地址已有未终止的活跃会话则返回 `None`。
+    ///
+    /// 拨号期间同一地址可能已有入站连接登记：旧实现直接覆盖 `peers` 表中的
+    /// 旧 cell，旧会话结束后 `unregister_peer` 因 `Arc::ptr_eq` 不匹配而无法
+    /// 删除新登记，且同时跑两条会话共享片分配/管道，造成重复连接与泄漏。
+    fn try_register_peer(&self, addr: SocketAddr, source: PeerSource) -> Option<Arc<PeerCell>> {
+        let cell = self.new_peer_cell(addr, source);
+        let mut peers = self.peers.write().unwrap();
+        if let Some(cur) = peers.get(&addr) {
+            if !cur.kill.is_cancelled() {
+                return None;
+            }
+        }
+        peers.insert(addr, cell.clone());
+        Some(cell)
+    }
+
+    /// 为对端创建共享状态（单测/无并发场景便捷入口）。
     fn register_peer(&self, addr: SocketAddr, source: PeerSource) -> Arc<PeerCell> {
+        self.try_register_peer(addr, source).unwrap_or_else(|| {
+            self.peers
+                .read()
+                .unwrap()
+                .get(&addr)
+                .cloned()
+                .expect("register_peer 失败且无已有 peer")
+        })
+    }
+
+    /// 构建一条新的 peer 共享状态（不写入 peers 表）。
+    fn new_peer_cell(&self, addr: SocketAddr, source: PeerSource) -> Arc<PeerCell> {
         let now = Instant::now();
         // 无元数据阶段（磁力）piece_count 为 0，元数据就绪后按需重建
         let piece_count = self
@@ -3154,7 +3384,6 @@ impl TorrentEngine {
             out_kick: tokio::sync::Notify::new(),
             kill: CancellationToken::new(),
         });
-        self.peers.write().unwrap().insert(addr, cell.clone());
         cell
     }
 
@@ -3333,10 +3562,17 @@ impl TorrentEngine {
             return;
         }
 
-        // 淘汰底部 10% 的慢速 peer（至少留一个）
+        // 淘汰底部 10% 的慢速 peer（至少留一个）。
+        // 先按"真正可淘汰"（过了宽限期且确实低于阈值）过滤再截取名额：
+        // 旧实现先 take(evict_count) 再在循环里跳过新连接，若最低的 10%
+        // 恰好都是刚连上的 peer，后面同样慢的老 peer 一个也不会被换掉。
         let evict_count = (active / 10).max(1).min(candidates.len().saturating_sub(1));
         let now = Instant::now();
-        for (addr, cell, speed, connected_at) in candidates.iter().take(evict_count) {
+        let mut evicted = 0usize;
+        for (addr, cell, speed, connected_at) in candidates.iter() {
+            if evicted >= evict_count {
+                break;
+            }
             // 新连接给 40s 宽限期（与调度器 grace_period 一致）：
             // 真实网络下 peer 从连接到首个块到达需要 20-40s
             if now.duration_since(*connected_at) < Duration::from_secs(40) {
@@ -3349,6 +3585,7 @@ impl TorrentEngine {
                     "淘汰慢速节点"
                 );
                 self.unregister_peer(addr, cell.clone());
+                evicted += 1;
             }
         }
     }
@@ -4044,20 +4281,12 @@ impl TorrentEngine {
         let need = self.config.max_peers - connected;
         let mut new_peers: Vec<(SocketAddr, Arc<PeerCell>)> = Vec::new();
         {
-            let mut pending = self.pending.lock().unwrap();
-            pending.retain(|a, _| !self.is_banned(&a.ip()) && !self.is_antileech_blocked(&a.ip()));
-            let taken: Vec<(SocketAddr, PeerSource)> = pending
-                .iter()
-                .filter(|(a, _)| !is_unroutable(a) && a.port() != 0)
-                .take(need)
-                .map(|(a, s)| (*a, *s))
-                .collect();
-            for (a, _) in &taken {
-                pending.remove(a);
-            }
+            let taken = self.take_pending_candidates(need);
             for (a, source) in taken {
-                let cell = self.register_peer(a, source);
-                new_peers.push((a, cell));
+                // 期间可能已被入站连接/其他路径登记为活跃 peer：不覆盖旧会话
+                if let Some(cell) = self.try_register_peer(a, source) {
+                    new_peers.push((a, cell));
+                }
             }
         }
         for (addr, cell) in new_peers {
@@ -4432,12 +4661,10 @@ impl TorrentEngine {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let cell = me.register_peer(target, PeerSource::Holepunch);
-            let result = me
-                .clone()
-                .run_peer(target, stream, true, None)
-                .await;
-            me.unregister_peer(&target, cell);
+            // 走 run_peer 的自注册/自注销路径（source 由 Holepunch 标记）：旧实现
+            // 先 register 一个 cell，却给 run_peer 传 None 让它再注册覆盖，
+            // 两个 cell 交替注销导致泄漏/误取消。
+            let result = me.clone().run_peer(target, stream, true, None).await;
             if let Err(e) = result {
                 tracing::debug!(peer = %target, error = %e, "打洞建立的会话结束");
             }
@@ -4469,7 +4696,7 @@ impl TorrentEngine {
             return;
         }
         let mut pending = self.pending.lock().unwrap();
-        if pending.len() < self.config.max_peers * 2
+        if pending.len() < self.pending_pool_limit()
             && !pending.contains_key(&addr)
             && !self.peers.read().unwrap().contains_key(&addr)
         {
@@ -4518,7 +4745,9 @@ impl TorrentEngine {
             }
             // 被动连接：自注册 + 会话结束后自注销（与出站路径对称的收尾）
             None => {
-                let cell = self.register_peer(addr, PeerSource::Incoming);
+                let Some(cell) = self.try_register_peer(addr, PeerSource::Incoming) else {
+                    return Err("同地址已有活跃连接，忽略重复会话".into());
+                };
                 let result = self
                     .clone()
                     .run_peer_inner(addr, stream, we_initiate, cell.clone())
@@ -4672,6 +4901,14 @@ impl TorrentEngine {
             tracing::warn!(peer = %addr, "对端 info_hash 不匹配，断开");
             return Err("对端 info_hash 不匹配".into());
         }
+        // 自连接检测：tracker/DHT/PEX/LSD 都可能把本端自己的公网地址回传，
+        // 自连握手会成功但永远没有数据，占着连接槽与调度名额。旧实现
+        // 仅靠监听端口一刀切（误杀远端同端口 peer）且无法识别公网自连；
+        // 握手后比对 peer_id 是可靠且无副作用的最终关卡（覆盖明文与 MSE）。
+        if peer_hs.peer_id == our_id {
+            tracing::debug!(peer = %addr, "连接到自身（peer_id 相同），断开");
+            return Err("对端 peer_id 与本端相同（自连接）".into());
+        }
 
         tracing::info!(
             peer = %addr,
@@ -4796,14 +5033,26 @@ impl TorrentEngine {
             self.ensure_interested(&mut peer_stream, &cell).await?;
         }
 
-        // BEP 5: DHT Port 消息（双方都支持 DHT 时通告端口）。
-        // Fast Extension 对端上消息 id 9 是 HaveAll，绝不能发 Port（会被判协议违规）。
-        if cell.state.lock().unwrap().dht_enabled
-            && !fast_ext
-            && self.config.dht_port > 0
-        {
+        // BEP 5: DHT Port 消息（双方都支持 DHT 时通告本端 DHT 端口）。
+        //
+        // 消息 id 9（Port）与 BEP 6 Fast Extension 不冲突（Fast Extension
+        // 占用 13..=17：SuggestPiece/HaveAll/HaveNone/RejectRequest/AllowedFast），
+        // 旧实现误以为冲突而加上 `!fast_ext`，导致几乎所有现代客户端（都
+        // 声明 Fast Extension）永远收不到我们的 DHT Port，少了一条让别人
+        // 主动来我们 DHT/回传节点的通路。端口取实际绑定端口（dht_port=0
+        // 时系统分配），旧实现用 config.dht_port 导致系统分配端口时恒为 0
+        // 而从不发送。
+        let actual_dht_port = {
+            let guard = self.dht.lock().unwrap();
+            guard
+                .as_ref()
+                .and_then(|d| d.local_addr().ok())
+                .map(|a| a.port())
+                .unwrap_or(self.config.dht_port)
+        };
+        if cell.state.lock().unwrap().dht_enabled && actual_dht_port > 0 {
             peer_stream
-                .write_all(&Message::Port(self.config.dht_port).encode())
+                .write_all(&Message::Port(actual_dht_port).encode())
                 .await
                 .map_err(|e| format!("DHT port 消息发送失败: {e}"))?;
         }
@@ -4885,8 +5134,13 @@ impl TorrentEngine {
         // Choking 算法每 10s 执行一轮
         let mut choke_timer = tokio::time::interval(CHOKE_INTERVAL);
         choke_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // PEX 每 60s 发送一次
-        let mut pex_timer = tokio::time::interval(PEX_INTERVAL);
+        // PEX 周期 60s，但首次在握手后 5s 尽快发送一轮：interval 默认
+        // 立即首 tick，此时往往只有本连接、收集不到其它 peer，白等一轮后
+        // 要再等 60s 才能把已连接节点交换出去。
+        let mut pex_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            PEX_INTERVAL,
+        );
         pex_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // ut_holepunch 中介转发等跨会话扩展消息：1s 出队，避免依赖 10s 的 choke 轮
         let mut ext_timer = tokio::time::interval(Duration::from_secs(1));
@@ -5092,12 +5346,15 @@ impl TorrentEngine {
                             }
                         }
                         Message::RejectRequest { index, begin, length: _ } => {
-                            // Fast Extension: 对端拒绝了我们的请求
-                            ctx.in_flight.remove(&(index, begin));
-                            ctx.cell
-                                .in_flight
-                                .store(ctx.in_flight.len(), Ordering::Relaxed);
-                            ctx.stale_count = ctx.stale_count.saturating_add(1);
+                            // Fast Extension: 对端拒绝了我们的请求。
+                            // 只处理确实在途的请求：伪造的 Reject 不能
+                            // 反复推高 stale_count 触发误判换节点。
+                            if ctx.in_flight.remove(&(index, begin)) {
+                                ctx.cell
+                                    .in_flight
+                                    .store(ctx.in_flight.len(), Ordering::Relaxed);
+                                ctx.stale_count = ctx.stale_count.saturating_add(1);
+                            }
                             tracing::debug!(
                                 peer = %ctx.cell.addr,
                                 piece = index,
@@ -5124,12 +5381,16 @@ impl TorrentEngine {
                             );
                             // 如果该片未分配且我们缺失，加入该 peer 的片队列
                             if !self.is_done() {
-                                let (missing, plen) = {
+                                let (missing, plen, count) = {
                                     let guard = self.store.lock().unwrap();
                                     let store = guard.as_ref().unwrap();
-                                    (!store.have_piece(index), store.piece_len(index) as u32)
+                                    (
+                                        !store.have_piece(index),
+                                        store.piece_len(index) as u32,
+                                        store.piece_count(),
+                                    )
                                 };
-                                if missing {
+                                if missing && index < count && plen > 0 {
                                     let room = {
                                         let q = ctx.cell.queued.lock().unwrap();
                                         q.len() < MAX_QUEUED_PIECES && !q.contains(&index)
@@ -5250,6 +5511,33 @@ impl TorrentEngine {
                             let mut force_refill = false;
                             if !ctx.cell.queued.lock().unwrap().contains(&index) {
                                 continue; // 非本连接下载中的片，丢弃
+                            }
+                            // 只接受本连接确实发过请求的 (index, begin)：
+                            // 未请求块不能计入进度，否则恶意/错乱对端塞入的
+                            // 假块会提前触发整片校验、丢弃正常数据后反复重下。
+                            if !ctx.in_flight.contains(&(index, begin)) {
+                                continue;
+                            }
+                            let expected_len = {
+                                let guard = self.store.lock().unwrap();
+                                guard
+                                    .as_ref()
+                                    .and_then(|store| expected_block_len(store.piece_len(index) as u32, begin))
+                            };
+                            let Some(expected_len) = expected_len else {
+                                tracing::warn!(peer = %ctx.cell.addr, piece = index, begin, "收到越界块响应，忽略");
+                                continue;
+                            };
+                            if block.len() != expected_len as usize {
+                                tracing::warn!(
+                                    peer = %ctx.cell.addr,
+                                    piece = index,
+                                    begin,
+                                    got = block.len(),
+                                    expected = expected_len,
+                                    "响应块长度与请求不符，断开对端"
+                                );
+                                return Err("响应块长度与请求不符".into());
                             }
                             // 限速检查（读动态限额，运行时可通过 set_rate_limits 调整）。
                             // 循环直到消费成功：旧实现单次等待封顶 500ms 且不扣令牌，
@@ -5425,7 +5713,7 @@ impl TorrentEngine {
 
         let mut m = BTreeMap::new();
         // 分配 ut_pex ext_id = 1（PEX 关闭时不声明，对端也就不会发 PEX）
-        if self.config.enable_pex {
+        if self.pex_enabled() {
             m.insert(b"ut_pex".to_vec(), Value::Int(1));
         }
         // 磁力链接支持：声明 ut_metadata（BEP 9）
@@ -5457,7 +5745,7 @@ impl TorrentEngine {
     }
 
     /// 处理收到的 BEP 10 扩展消息。
-    fn handle_extension_message(&self, ext_id: u8, payload: &[u8], cell: &Arc<PeerCell>) {
+    fn handle_extension_message(self: &Arc<Self>, ext_id: u8, payload: &[u8], cell: &Arc<PeerCell>) {
         use xfer_bencode::Value;
         if ext_id == 0 {
             // 扩展握手响应：解析对端支持的扩展
@@ -5482,7 +5770,7 @@ impl TorrentEngine {
                     if let Some(Value::Dict(m)) = d.get(b"m".as_slice()) {
                         // PEX 关闭时不接受对端协商的 ut_pex（后续 PEX 消息一律忽略）
                         if let Some(Value::Int(id)) = m.get(b"ut_pex".as_slice()) {
-                            if self.config.enable_pex {
+                            if self.pex_enabled() {
                                 let mut st = cell.state.lock().unwrap();
                                 st.ut_pex_id = *id as u8;
                                 st.our_ut_pex_id = 1; // 我们分配的 ut_pex id
@@ -5509,30 +5797,42 @@ impl TorrentEngine {
                     }
                 }
             }
-        } else if ext_id == 1 {
-            // ut_pex 消息（PEX，BEP 11）
-            // 在此简化处理：解析并添加新 peer（过滤回环地址）
-            if let Ok(msg) = xfer_discovery::pex::PexMessage::decode(payload) {
-                let new_peers: Vec<SocketAddr> = msg
-                    .added
-                    .iter()
-                    .map(|p| p.addr)
-                    .filter(|a| !is_loopback(a))
-                    .collect();
-                if !new_peers.is_empty() {
-                    tracing::debug!(
-                        peer = %cell.addr,
-                        new_peers = new_peers.len(),
-                        "PEX 收到新 peer"
-                    );
-                    // 直接添加 peer（同步插入，不 spawn）
-                    let max = self.config.max_peers * 2;
-                    let mut p = self.pending.lock().unwrap();
-                    for addr in new_peers {
-                        if p.len() >= max {
-                            break;
-                        }
-                        p.insert(addr, PeerSource::Pex);
+        } else {
+            // 仅当 PEX 已启用、且该 ext_id 正是**本端**在扩展握手中
+            // 分配给 ut_pex 的 id 时，才按 PEX 处理。旧实现硬编码
+            // `ext_id == 1`：既在 PEX 关闭时仍接收 PEX，也会把对端发往
+            // 我们其他扩展（如 ut_metadata）的消息误判为 PEX；且绕过了
+            // add_peers 的统一过滤（v4-mapped 归一化、不可路由/0 端口/
+            // 自连/去重/满池策略、peer_kick 唤醒与失败计数清零）。
+            let expected_our_pex_id = {
+                let st = cell.state.lock().unwrap();
+                if self.pex_enabled() {
+                    st.our_ut_pex_id
+                } else {
+                    0
+                }
+            };
+            if expected_our_pex_id != 0 && ext_id == expected_our_pex_id {
+                if let Ok(msg) = xfer_discovery::pex::PexMessage::decode(payload) {
+                    let new_peers: Vec<SocketAddr> = msg
+                        .added
+                        .iter()
+                        .map(|p| p.addr)
+                        .filter(|a| !is_loopback(a))
+                        .collect();
+                    if !new_peers.is_empty() {
+                        tracing::debug!(
+                            peer = %cell.addr,
+                            new_peers = new_peers.len(),
+                            "PEX 收到新 peer"
+                        );
+                        // 统一走 add_peers 异步入库：过滤、去重、唤醒拨号
+                        // 与 tracker/DHT 完全一致（同步直接插 pending 会
+                        // 塞入假地址且不唤醒主循环）。
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            engine.add_peers(new_peers, PeerSource::Pex).await;
+                        });
                     }
                 }
             }
@@ -6298,7 +6598,7 @@ impl TorrentEngine {
         cell: &Arc<PeerCell>,
         pex_exchange: &mut xfer_discovery::pex::PexExchange,
     ) -> Result<(), String> {
-        if !self.config.enable_pex {
+        if !self.pex_enabled() {
             return Ok(());
         }
         let ut_pex_id = cell.state.lock().unwrap().ut_pex_id;
@@ -6313,8 +6613,13 @@ impl TorrentEngine {
                 .values()
                 .filter(|c| c.addr != cell.addr) // 不包含目标 peer 自身
                 .filter(|c| !is_loopback(&c.addr)) // 不通告回环地址
-                .map(|c| {
+                .filter(|c| !c.kill.is_cancelled())
+                .filter_map(|c| {
                     let st = c.state.lock().unwrap();
+                    // 只通告已完成握手、确实连通过的 peer：peers 表里的
+                    // 拨号中/握手失败条目没有 peer_id，通告出去只会让对方
+                    // 把拨号名额浪费在死地址上。
+                    st.peer_id?;
                     // flags（BEP 11）：加密 / uTP / holepunch 能力位。
                     // holepunch 位让 libtorrent 系客户端把我们已连接的 peer
                     // 当作可用的中介候选；uTP 位标记该 peer 经 uTP 连接。
@@ -6328,7 +6633,7 @@ impl TorrentEngine {
                     if st.ut_holepunch_id != 0 {
                         flags |= xfer_discovery::pex::flags::HOLEPUNCH;
                     }
-                    (c.addr, st.peer_id.unwrap_or(PeerId([0; 20])), flags)
+                    Some((c.addr, st.peer_id.unwrap_or(PeerId([0; 20])), flags))
                 })
                 .collect()
         };
@@ -6638,13 +6943,17 @@ impl TorrentEngine {
         // 校验也直接读这份缓冲、不必回读磁盘。
         // - 跨界片（分段落在未选文件里）没有句柄可写，**必须**走缓冲；
         // - 其余片在全局配额（MAX_BUFFERED_BYTES）内也走缓冲；
-        // - 配额用尽时回退逐块直写，保证内存不被吃穿。
+        // - 配额用尽时回退逐块直写，保证内存不被吃穿；
+        // - 播放头激活时**不走缓冲**：块直接写进目标文件，媒体引擎
+        //   才能边下边读（整片写回缓存或连接级块缓冲对它是不可见的）。
+        let streaming = self.playhead.load(Ordering::Relaxed) != u64::MAX;
         let must_buffer = ctx.buffered.contains(&index) || store.piece_needs_buffer(index);
-        let within_quota = self
-            .buffered_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(block.len() as u64)
-            <= MAX_BUFFERED_BYTES;
+        let within_quota = !streaming
+            && self
+                .buffered_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(block.len() as u64)
+                <= MAX_BUFFERED_BYTES;
         if must_buffer || within_quota {
             ctx.buffered.insert(index);
             if ctx
@@ -6733,9 +7042,14 @@ impl TorrentEngine {
         if store.have_piece(index) {
             return false;
         }
-        // 已在磁盘上的片只标记；跨界片（内存路径）才整片写盘
+        // 已在磁盘上的片只标记；跨界片（内存路径）才整片写盘。
+        // 播放头激活期间绕过写回缓存：新完成的片必须立刻落到磁盘，
+        // 否则外部媒体引擎读到的仍是零。
+        let streaming = self.playhead.load(Ordering::Relaxed) != u64::MAX;
         let written = if on_disk {
             Ok(())
+        } else if streaming {
+            store.write_piece_uncached(index, data)
         } else {
             store.write_piece(index, data)
         };
@@ -8481,6 +8795,85 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn add_peers_keeps_remote_same_listen_port_but_drops_own_loopback() {
+        let engine = TorrentEngine::new_magnet([9u8; 20], TorrentConfig::default()).unwrap();
+        engine.actual_listen_port.store(6881, Ordering::Relaxed);
+        let remote_same_port: SocketAddr = "198.51.100.7:6881".parse().unwrap();
+        let own_loopback: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let mapped_v4: SocketAddr = "[::ffff:198.51.100.8]:6881".parse().unwrap();
+        engine
+            .add_peers(
+                vec![remote_same_port, own_loopback, mapped_v4],
+                PeerSource::Tracker,
+            )
+            .await;
+        let pending = engine.pending.lock().unwrap();
+        assert!(
+            pending.contains_key(&remote_same_port),
+            "远端同端口 peer 不得被监听端口过滤误杀"
+        );
+        assert!(
+            !pending.contains_key(&own_loopback),
+            "本机回环同端口监听器仍应过滤"
+        );
+        assert!(
+            pending.contains_key(&"198.51.100.8:6881".parse().unwrap()),
+            "v4-mapped 应归一化为 IPv4 后保留"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_pending_candidates_prefers_never_failed_peers() {
+        let engine = TorrentEngine::new_magnet([9u8; 20], TorrentConfig::default()).unwrap();
+        let dead: SocketAddr = "198.51.100.9:6881".parse().unwrap();
+        let fresh: SocketAddr = "198.51.100.10:6881".parse().unwrap();
+        engine.dial_failures.lock().unwrap().insert(dead, 3);
+        {
+            let mut pending = engine.pending.lock().unwrap();
+            pending.insert(dead, PeerSource::Tracker);
+            pending.insert(fresh, PeerSource::Tracker);
+        }
+        let taken = engine.take_pending_candidates(1);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, fresh, "应以失败次数升序优先取新鲜节点");
+    }
+
+    #[tokio::test]
+    async fn pex_uses_our_negotiated_ext_id_and_goes_through_add_peers() {
+        use xfer_discovery::pex::{PexMessage, PexPeer};
+        let engine = TorrentEngine::new_magnet([9u8; 20], TorrentConfig::default()).unwrap();
+        let cell = make_holepunch_cell("203.0.113.20:30001".parse().unwrap(), 0);
+        {
+            let mut st = cell.state.lock().unwrap();
+            st.our_ut_pex_id = 1;
+            st.ut_pex_id = 7;
+        }
+        let new_addr: SocketAddr = "198.51.100.21:6881".parse().unwrap();
+        let msg = PexMessage {
+            added: vec![PexPeer {
+                addr: new_addr,
+                flags: 0,
+            }],
+            dropped: vec![],
+        };
+        let payload = msg.encode();
+        // 对端发往其他 ext_id（例如 ut_metadata=2）不得被当成 PEX
+        engine.handle_extension_message(2, &payload, &cell);
+        assert!(engine.pending.lock().unwrap().is_empty());
+        // 发往本端分配的 ut_pex id 才处理，且异步经过 add_peers 入池
+        engine.handle_extension_message(1, &payload, &cell);
+        let mut inserted = false;
+        for _ in 0..50 {
+            if engine.pending.lock().unwrap().contains_key(&new_addr) {
+                inserted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(inserted, "PEX 新 peer 应进入 pending");
+    }
+
     /// 构造零值 PeerState（测试用）。
     fn empty_peer_state() -> PeerState {
         let now = Instant::now();
@@ -9297,6 +9690,26 @@ mod tests {
         assert!(refills >= 1, "窗口降到水位时应当补请求");
     }
 
+    #[test]
+    fn expected_block_len_matches_request_blocks() {
+        // 完整片：每个 16KiB 块起点都返回 BLOCK_SIZE
+        for (begin, len) in request_blocks(4 * BLOCK_SIZE, BLOCK_SIZE) {
+            assert_eq!(expected_block_len(4 * BLOCK_SIZE, begin), Some(len));
+        }
+        // 末片不足一块：最后一块长度按实际剩余字节
+        let last_len = BLOCK_SIZE + 123;
+        assert_eq!(expected_block_len(last_len, 0), Some(BLOCK_SIZE));
+        assert_eq!(expected_block_len(last_len, BLOCK_SIZE), Some(123));
+        // 越界 / 非块边界 / 空片一律拒绝
+        assert_eq!(expected_block_len(last_len, last_len), None);
+        assert_eq!(expected_block_len(last_len, last_len + 1), None);
+        assert_eq!(expected_block_len(last_len, 1024), None);
+        assert_eq!(expected_block_len(0, 0), None);
+        // 收到的长度必须精确等于预期，短包或超长包都不能写盘
+        assert_ne!(expected_block_len(last_len, BLOCK_SIZE), Some(122));
+        assert_ne!(expected_block_len(last_len, BLOCK_SIZE), Some(124));
+    }
+
     /// 调度器的保底连接数必须由 `max_peers` 推导，不能在上游写死。
     ///
     /// 这条曾是真实事故：`scheduler_config` 里写死 `min_peers: 2`，而
@@ -9391,4 +9804,92 @@ mod tests {
         // tracker 明确要求的最小间隔优先（私有 tracker 超频会被封）
         assert_eq!(announce_interval_secs(50, false, 1800, 1800), 1800);
     }
+    /// BEP 27：private 种子必须禁用 PEX/DHT/LSD；磁力在元数据到手前不知道，
+    /// 安装 private 元数据后也要立即生效。
+    #[test]
+    fn private_torrent_disables_pex_including_magnet_metadata_arrival() {
+        use sha1::{Digest, Sha1};
+        use xfer_bencode::{FileEntry, Info, TorrentMeta};
+
+        let root = std::env::temp_dir().join(format!(
+            "xfer-bt-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut h = Sha1::new();
+        h.update(b"a");
+        let hash: [u8; 20] = h.finalize().into();
+        let meta = TorrentMeta {
+            info: Info {
+                name: "secret.bin".into(),
+                piece_length: 4,
+                pieces: vec![hash],
+                files: vec![FileEntry {
+                    is_padding: false,
+                    path: vec!["secret.bin".into()],
+                    length: 1,
+                }],
+                multi_file: false,
+                private: true,
+            },
+            info_hash: [3; 20],
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            raw_bencode: None,
+            raw_info: None,
+        };
+
+        let cfg = TorrentConfig {
+            dir: root.clone(),
+            enable_pex: true,
+            ..Default::default()
+        };
+        let engine = TorrentEngine::new(meta.clone(), cfg).unwrap();
+        assert!(engine.is_private_torrent());
+        assert!(!engine.pex_enabled(), "私有 .torrent 不得启用 PEX");
+        assert!(!handshake_advertises_ut_pex(&engine));
+
+        // 磁力：未知阶段允许 PEX，拿到 private 元数据后立即禁止
+        let cfg = TorrentConfig {
+            dir: root.clone(),
+            enable_pex: true,
+            ..Default::default()
+        };
+        let magnet = TorrentEngine::new_magnet([3; 20], cfg).unwrap();
+        assert!(!magnet.is_private_torrent());
+        assert!(magnet.pex_enabled());
+        magnet.install_metadata(meta).unwrap();
+        assert!(magnet.is_private_torrent());
+        assert!(!magnet.pex_enabled(), "private 元数据到手后必须立刻禁用 PEX");
+        assert!(!handshake_advertises_ut_pex(&magnet));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn handshake_advertises_ut_pex(e: &TorrentEngine) -> bool {
+        // 扩展握手的负载是 bencode 字典，声明 PEX 时必定出现 b"ut_pex" 键
+        let raw = e.build_extension_handshake();
+        raw.windows(b"ut_pex".len()).any(|w| w == b"ut_pex")
+    }
+
+    #[test]
+    fn merged_announce_urls_dedup_and_drop_websocket() {
+        let statics = vec![
+            "http://a/announce".to_string(),
+            "wss://ws/announce".to_string(),
+            "http://a/announce".to_string(),
+        ];
+        let dyns = vec!["http://b/announce".to_string(), "http://a/announce".to_string()];
+        assert_eq!(
+            TorrentEngine::merged_announce_urls(&statics, &dyns),
+            vec!["http://a/announce".to_string(), "http://b/announce".to_string()]
+        );
+    }
+
 }

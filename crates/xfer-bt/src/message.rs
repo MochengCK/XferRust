@@ -85,27 +85,27 @@ pub enum Message {
         length: u32,
     },
     // ---- Fast Extension (BEP 6) ----
-    /// 0x09 HaveAll：对端拥有全部片（Fast Extension）。
+    /// 0x0E HaveAll：对端拥有全部片（Fast Extension）。
     HaveAll,
-    /// 0x0A HaveNone：对端没有片（Fast Extension）。
+    /// 0x0F HaveNone：对端没有片（Fast Extension）。
     HaveNone,
-    /// 0x0B RejectRequest：拒绝请求（Fast Extension）。
+    /// 0x10 RejectRequest：拒绝请求（Fast Extension）。
     RejectRequest {
         index: u32,
         begin: u32,
         length: u32,
     },
-    /// 0x0C AllowedFast：允许快速下载的片索引（Fast Extension）。
+    /// 0x11 AllowedFast：允许快速下载的片索引（Fast Extension）。
     AllowedFast(u32),
     /// 0x0D SuggestPiece：建议下载的片索引（Fast Extension）。
     SuggestPiece(u32),
     // ---- DHT (BEP 5) ----
-    /// 0x09 Port：通告 DHT 监听端口。
-    /// 注意：Port 的消息 id 是 9，但 BEP 5 使用 reserved[7] bit 0x01。
-    /// 实际上 Port 消息 id = 9 在旧规范中与 HaveAll 冲突，
-    /// 但 BEP 6 Fast Extension 使用 0x09 = HaveAll。
-    /// BEP 5 Port 消息的 id 是 9（在非 Fast Extension 对端上），
-    /// 在 Fast Extension 对端上不发送 Port 消息（DHT 通过 reserved bits 协商）。
+    /// 0x09 Port：通告 DHT 监听端口（BEP 5）。
+    ///
+    /// 注意：消息 id 9（Port）与 BEP 6 Fast Extension **不冲突** ——
+    /// Fast Extension 占用 13..=17（SuggestPiece=13、HaveAll=14、
+    /// HaveNone=15、RejectRequest=16、AllowedFast=17），DHT 通过
+    /// reserved[7] bit 0x01 协商，Port 消息在任何声明 DHT 的对端上都可发送。
     Port(u16),
     // ---- Extension Protocol (BEP 10) ----
     /// 0x14 Extended：扩展协议消息 (id=20, payload = ext_id + body)。

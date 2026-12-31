@@ -124,12 +124,36 @@ impl RoutingTable {
         }
     }
 
-    /// 获取距离目标 info_hash 最近的 K 个节点（用于 find_node/get_peers 响应）。
+    /// 获取距离目标 info_hash 最近的 K 个节点（用于 find_node/get_peers 响应
+    /// 以及本地迭代查询的候选）。
+    ///
+    /// 同时纳入满桶的 `replacements` 候补：旧实现只看活跃 nodes，桶一满新
+    /// 发现的健康节点就永远进不了任何查询候选；而 replacements 本身是
+    /// 真实响应过我们的节点，参与查询既安全又能显著拓宽冷启动/冷门种子
+    /// 的节点来源。结果仍按距离排序并截取 `count`。
     pub fn closest(&self, target: &NodeId, count: usize) -> Vec<NodeEntry> {
+        self.closest_where(target, count, |_| true)
+    }
+
+    /// 同 [`RoutingTable::closest`]，但只考虑满足 `pred` 的节点。
+    ///
+    /// 双栈 DHT 必须按地址族分别取最近 K 个：`nodes`（IPv4）与 `nodes6`
+    /// 各自最多承载 K 条，若先混合取 K 再过滤，IPv6 节点较多时 IPv4 请求方
+    /// 会拿到明显少于 K 个（甚至 0 个）节点，发现能力直接打折。
+    pub fn closest_where<F>(&self, target: &NodeId, count: usize, pred: F) -> Vec<NodeEntry>
+    where
+        F: Fn(&NodeEntry) -> bool,
+    {
         let mut all: Vec<(NodeId, NodeEntry)> = Vec::new();
+        let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for bucket in &self.buckets {
-            for n in &bucket.nodes {
-                all.push((n.id, n.clone()));
+            for n in bucket.nodes.iter().chain(bucket.replacements.iter()) {
+                if !pred(n) {
+                    continue;
+                }
+                if seen.insert(n.id) {
+                    all.push((n.id, n.clone()));
+                }
             }
         }
         // 按 XOR 距离排序（升序 = 越近越前）
@@ -182,11 +206,16 @@ impl RoutingTable {
         let our_id = NodeId::from_hex(our_hex)?;
         let mut table = Self::new(our_id);
         if let Some(arr) = v["nodes"].as_array() {
+            // 单条损坏（缺字段/十六进制非法/地址非法）只跳过该条：
+            // 旧实现用 `?` 让整张路由表恢复失败，一个坏节点就丢掉全部可用节点。
             for n in arr {
-                let id_hex = n["id"].as_str()?;
-                let addr_s = n["addr"].as_str()?;
-                let id = NodeId::from_hex(id_hex)?;
-                let addr: SocketAddr = addr_s.parse().ok()?;
+                let Some(id) = n["id"].as_str().and_then(NodeId::from_hex) else {
+                    continue;
+                };
+                let Some(addr) = n["addr"].as_str().and_then(|s| s.parse::<SocketAddr>().ok())
+                else {
+                    continue;
+                };
                 table.add(NodeEntry { id, addr });
             }
         }
@@ -251,6 +280,26 @@ mod tests {
         // 该 bucket 最多 K 个
         let total = rt.len();
         assert_eq!(total, K, "bucket 容量限制为 K={K}");
+    }
+
+    #[test]
+    fn replacements_are_visible_to_closest() {
+        let our = node_id_from_seed(b"our-node");
+        let mut rt = RoutingTable::new(our);
+        for i in 0..(K + 5) {
+            let mut id_bytes = our.0;
+            id_bytes[19] = i as u8;
+            rt.add(NodeEntry {
+                id: NodeId(id_bytes),
+                addr: format!("10.0.0.{i}:6881").parse().unwrap(),
+            });
+        }
+        assert_eq!(rt.len(), K);
+        let target = NodeId::from_bytes(&[0xff; 20]);
+        let all = rt.closest(&target, 64);
+        // 前 K 个进活跃 nodes，其余进 replacements；closest 必须把两者都
+        // 纳入候选（活跃节点仍为 K，所以结果多于 K 即证明候补生效）。
+        assert_eq!(all.len(), K + 5, "满桶候补节点也应参与查询候选");
     }
 
     #[test]

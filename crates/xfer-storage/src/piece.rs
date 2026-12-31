@@ -655,6 +655,15 @@ impl PieceStore {
             .map(|c| c.data.as_slice())
     }
 
+    /// 丢弃某片尚未落盘的缓存副本（该片已被更新版本直接写入磁盘时调用）。
+    fn drop_cached(&mut self, index: u32) {
+        if let Some(pos) = self.write_cache.iter().position(|c| c.index == index) {
+            if let Some(old) = self.write_cache.remove(pos) {
+                self.write_cache_bytes -= old.data.len() as u64;
+            }
+        }
+    }
+
     /// 把缓存中的片全部落盘并清空缓存（按入队顺序写出）。
     ///
     /// 某片落盘失败时该片数据放回队首并立即返回错误：调用方（可能是
@@ -778,20 +787,30 @@ impl PieceStore {
     /// 片校验在调用方针对完整片数据完成，跳过不影响完整性判定。
     pub fn write_piece(&mut self, index: u32, data: &[u8]) -> std::io::Result<()> {
         if self.cache_limit == 0 || data.len() as u64 > self.cache_limit {
+            // 直写新数据前清掉同片的旧缓存副本：否则缓存命中会继续读到旧字节，
+            // 磁盘上是新的、内存里是旧的，校验与播放各看到一份数据。
+            self.drop_cached(index);
             return self.write_piece_direct(index, data);
         }
         // 同片重复写入（重下/双路竞态）时替换旧条目，避免重复计数
-        if let Some(pos) = self.write_cache.iter().position(|c| c.index == index) {
-            if let Some(old) = self.write_cache.remove(pos) {
-                self.write_cache_bytes -= old.data.len() as u64;
-            }
-        }
+        self.drop_cached(index);
         self.write_cache.push_back(CachedPiece {
             index,
             data: data.to_vec(),
         });
         self.write_cache_bytes += data.len() as u64;
         self.evict_to_limit()
+    }
+
+    /// 绕过写回缓存直接落盘（边下边播期间的新片必须立刻对媒体引擎可见）。
+    ///
+    /// 媒体引擎通过独立文件句柄读文件，写回缓存里的片在磁盘上仍是零；
+    /// 播放头激活期间用它替代 [`Self::write_piece`]。
+    pub fn write_piece_uncached(&mut self, index: u32, data: &[u8]) -> std::io::Result<()> {
+        // 同片若还有旧缓存副本，必须一并丢弃：外部媒体引擎读的是刚写入
+        // 磁盘的新字节，而本进程的 read_piece 会优先命中旧缓存 → 两路数据不一致。
+        self.drop_cached(index);
+        self.write_piece_direct(index, data)
     }
 
     /// 绕过缓存直接写磁盘（逐出 / flush / 缓存关闭时使用）。
@@ -1545,6 +1564,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 播放头激活期间用 `write_piece_uncached`：即使缓存配额充足，
+    /// 数据也必须立刻写进文件，供外部媒体引擎读取。
+    #[test]
+    fn uncached_write_is_visible_on_disk_immediately() {
+        let (dir, mut store, data) = cache_store("uncached");
+        store.set_write_cache_limit(4096).unwrap();
+        let p0: Vec<u8> = vec![6; 10];
+        store.write_piece_uncached(0, &p0).unwrap();
+        store.mark_done(0);
+        assert_eq!(store.write_cache_bytes(), 0);
+        assert!(!store.write_cache_contains(0));
+        assert_eq!(std::fs::read(&data).unwrap(), p0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn oversized_piece_bypasses_cache() {
         let (dir, mut store, data) = cache_store("oversize");
@@ -1746,4 +1780,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn uncached_write_invalidates_a_stale_cache_copy() {
+        let (dir, mut store, data) = cache_store("uncached-invalidate");
+        store.set_write_cache_limit(4096).unwrap();
+        let old: Vec<u8> = vec![0x11; 10];
+        let new: Vec<u8> = vec![0x22; 10];
+        store.write_piece(0, &old).unwrap();
+        assert!(store.write_cache_contains(0));
+        // 边下边播路径绕过缓存直写同片：缓存旧副本必须失效
+        store.write_piece_uncached(0, &new).unwrap();
+        assert!(!store.write_cache_contains(0), "旧缓存副本必须被丢弃");
+        assert_eq!(store.write_cache_bytes(), 0);
+        assert_eq!(store.read_piece(0).unwrap(), new, "读路径必须看到最新字节");
+        let f = std::fs::read(&data).unwrap();
+        assert_eq!(&f[..10], &new[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

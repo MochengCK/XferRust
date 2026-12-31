@@ -41,19 +41,40 @@ pub struct PeerAddr {
     pub addr: SocketAddr,
 }
 
-impl PeerAddr {
-    /// 编码为 6 字节 compact 格式。
-    pub fn encode_compact(&self) -> [u8; 6] {
-        let mut out = [0u8; 6];
-        if let std::net::IpAddr::V4(v4) = self.addr.ip() {
-            out[0..4].copy_from_slice(&v4.octets());
-        } else {
-            // IPv6 peer 在 compact peers6 字段处理（此处返回 IPv4 表示）
-            out[0..4].copy_from_slice(&[0; 4]);
+/// 过滤明显不可路由/非单播的节点与 peer 地址：留在路由表或候选池里只会
+/// 浪费查询/拨号名额（全零地址、广播、组播、文档保留段）。
+fn usable_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_documentation()
         }
-        let port = self.addr.port().to_be_bytes();
-        out[4..6].copy_from_slice(&port);
-        out
+        std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
+impl PeerAddr {
+    /// 编码为 6 字节 IPv4 compact 格式。
+    ///
+    /// 仅适用于 IPv4 地址。IPv6 地址没有 IPv4 compact 表示，返回全零
+    /// 占位（绝不能再把 0.0.0.0:port 当合法 IPv4 peer 发出去——接收方
+    /// 会把 0.0.0.0 当成本机/自身地址去连接）；IPv6 必须使用 `peers6`。
+    /// 需要区分“不可编码”的调用方应使用 [`Self::encode_compact_v4`]。
+    pub fn encode_compact(&self) -> [u8; 6] {
+        self.encode_compact_v4().unwrap_or([0u8; 6])
+    }
+
+    /// 仅 IPv4 可编码：IPv6 返回 `None`（由调用方放 peers6 / 跳过）。
+    pub fn encode_compact_v4(&self) -> Option<[u8; 6]> {
+        let std::net::IpAddr::V4(v4) = self.addr.ip() else {
+            return None;
+        };
+        let mut out = [0u8; 6];
+        out[0..4].copy_from_slice(&v4.octets());
+        out[4..6].copy_from_slice(&self.addr.port().to_be_bytes());
+        Some(out)
     }
 
     /// 从 6 字节 compact 解码（IPv4）。
@@ -62,11 +83,12 @@ impl PeerAddr {
         for c in data.chunks_exact(6) {
             let ip = [c[0], c[1], c[2], c[3]];
             let port = u16::from_be_bytes([c[4], c[5]]);
-            if port == 0 {
+            let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip));
+            if port == 0 || !usable_ip(addr) {
                 continue;
             }
             out.push(PeerAddr {
-                addr: SocketAddr::from((ip, port)),
+                addr: SocketAddr::new(addr, port),
             });
         }
         out
@@ -79,11 +101,12 @@ impl PeerAddr {
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&c[0..16]);
             let port = u16::from_be_bytes([c[16], c[17]]);
-            if port == 0 {
+            let addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip));
+            if port == 0 || !usable_ip(addr) {
                 continue;
             }
             out.push(PeerAddr {
-                addr: SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)), port),
+                addr: SocketAddr::new(addr, port),
             });
         }
         out
@@ -91,15 +114,18 @@ impl PeerAddr {
 }
 
 /// compact 节点信息：26 字节（20 ID + 4 IP + 2 端口）。
+///
+/// 仅编码 IPv4 节点；IPv6 节点在 `nodes`（BEP 5，固定 26 字节 IPv4 compact）
+/// 中没有表示，必须跳过（由 `nodes6` 字段承载）。此前把 IPv6 节点伪造成
+/// 127.0.0.1 写进 nodes，会让远端把 127.0.0.1 当真实节点加入路由表。
 pub fn encode_nodes_compact(nodes: &[NodeEntry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nodes.len() * 26);
     for n in nodes {
+        let std::net::IpAddr::V4(v4) = n.addr.ip() else {
+            continue;
+        };
         out.extend_from_slice(n.id.as_bytes());
-        if let std::net::IpAddr::V4(v4) = n.addr.ip() {
-            out.extend_from_slice(&v4.octets());
-        } else {
-            out.extend_from_slice(&[127, 0, 0, 1]); // 回退
-        }
+        out.extend_from_slice(&v4.octets());
         out.extend_from_slice(&n.addr.port().to_be_bytes());
     }
     out
@@ -113,12 +139,13 @@ pub fn decode_nodes_compact(data: &[u8]) -> Vec<NodeEntry> {
         id.copy_from_slice(&c[0..20]);
         let ip = [c[20], c[21], c[22], c[23]];
         let port = u16::from_be_bytes([c[24], c[25]]);
-        if port == 0 {
+        let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip));
+        if port == 0 || !usable_ip(addr) {
             continue;
         }
         out.push(NodeEntry {
             id: NodeId::from_bytes(&id),
-            addr: SocketAddr::from((ip, port)),
+            addr: SocketAddr::new(addr, port),
         });
     }
     out
@@ -133,12 +160,13 @@ pub fn decode_nodes6_compact(data: &[u8]) -> Vec<NodeEntry> {
         let mut ip = [0u8; 16];
         ip.copy_from_slice(&c[20..36]);
         let port = u16::from_be_bytes([c[36], c[37]]);
-        if port == 0 {
+        let addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip));
+        if port == 0 || !usable_ip(addr) {
             continue;
         }
         out.push(NodeEntry {
             id: NodeId::from_bytes(&id),
-            addr: SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)), port),
+            addr: SocketAddr::new(addr, port),
         });
     }
     out
@@ -655,17 +683,48 @@ pub fn encode_get_peers_response_with_peers(
     peers: &[PeerAddr],
     token: &[u8],
 ) -> Vec<u8> {
+    encode_get_peers_response_full(tid, our_id, peers, &[], &[], token)
+}
+
+/// 编码完整 get_peers 响应：同时携带 peers 与最近节点（BEP 5 允许
+/// `values`/`peers6` 与 `nodes`/`nodes6` 共存）。
+///
+/// 此前有 known peer 时只回 peers、不回 nodes，请求方拿到一批 peer 后
+/// 就失去继续向更近节点扩散的线索；带上最近节点既不妨碍对端立即使用
+/// peers，也能让迭代查找继续向网络深处扩展（冷门种子/多源 peer 发现）。
+pub fn encode_get_peers_response_full(
+    tid: &[u8],
+    our_id: &NodeId,
+    peers: &[PeerAddr],
+    nodes: &[NodeEntry],
+    nodes6: &[NodeEntry],
+    token: &[u8],
+) -> Vec<u8> {
     let mut r = BTreeMap::new();
     r.insert(b"id".to_vec(), Value::Bytes(our_id.as_bytes().to_vec()));
     let values: Vec<Value> = peers
         .iter()
-        .filter(|p| p.addr.is_ipv4())
-        .map(|p| Value::Bytes(p.encode_compact().to_vec()))
+        .filter_map(|p| p.encode_compact_v4())
+        .map(|b| Value::Bytes(b.to_vec()))
         .collect();
-    r.insert(b"values".to_vec(), Value::List(values));
+    if !values.is_empty() {
+        r.insert(b"values".to_vec(), Value::List(values));
+    }
     let peers6 = encode_peers6_compact(peers);
     if !peers6.is_empty() {
         r.insert(b"peers6".to_vec(), Value::Bytes(peers6));
+    }
+    if !nodes.is_empty() {
+        let compact = encode_nodes_compact(nodes);
+        if !compact.is_empty() {
+            r.insert(b"nodes".to_vec(), Value::Bytes(compact));
+        }
+    }
+    if !nodes6.is_empty() {
+        let compact = encode_nodes6_compact(nodes6);
+        if !compact.is_empty() {
+            r.insert(b"nodes6".to_vec(), Value::Bytes(compact));
+        }
     }
     r.insert(b"token".to_vec(), Value::Bytes(token.to_vec()));
     let mut top = BTreeMap::new();
@@ -757,6 +816,64 @@ mod tests {
             assert_eq!(orig.id, dec.id);
             assert_eq!(orig.addr, dec.addr);
         }
+    }
+
+    #[test]
+    fn get_peers_full_response_carries_peers_and_nodes() {
+        let tid = gen_tid();
+        let our = NodeId::random();
+        let peer = PeerAddr {
+            addr: "1.2.3.4:6881".parse().unwrap(),
+        };
+        let v4node = NodeEntry {
+            id: NodeId::from_bytes(&[3; 20]),
+            addr: "10.0.0.3:6881".parse().unwrap(),
+        };
+        let v6node = NodeEntry {
+            id: NodeId::from_bytes(&[4; 20]),
+            addr: "[2001:db8::4]:6881".parse().unwrap(),
+        };
+        let wire = encode_get_peers_response_full(
+            &tid,
+            &our,
+            std::slice::from_ref(&peer),
+            std::slice::from_ref(&v4node),
+            std::slice::from_ref(&v6node),
+            b"tok",
+        );
+        let parsed = parse_get_peers_response(&wire, &tid).unwrap();
+        assert_eq!(parsed.peers.unwrap().len(), 1);
+        assert_eq!(parsed.nodes.len(), 2);
+        assert!(parsed.nodes.iter().any(|n| n.id == v4node.id));
+        assert!(parsed.nodes.iter().any(|n| n.id == v6node.id));
+    }
+
+    #[test]
+    fn compact_nodes_skips_ipv6_and_nodes6_is_separate() {
+        let nodes = vec![
+            NodeEntry {
+                id: NodeId::from_bytes(&[1; 20]),
+                addr: "10.0.0.1:6881".parse().unwrap(),
+            },
+            NodeEntry {
+                id: NodeId::from_bytes(&[2; 20]),
+                addr: "[2001:db8::2]:6881".parse().unwrap(),
+            },
+        ];
+        let wire = encode_nodes_compact(&nodes);
+        assert_eq!(wire.len(), 26, "nodes 字段只允许 IPv4 compact（26 字节/条）");
+        let decoded = decode_nodes_compact(&wire);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].addr, "10.0.0.1:6881".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn compact_peer_ipv6_does_not_leak_port_as_ipv4() {
+        let p = PeerAddr {
+            addr: "[2001:db8::5]:6882".parse().unwrap(),
+        };
+        assert!(p.encode_compact_v4().is_none());
+        assert_eq!(p.encode_compact(), [0u8; 6]);
     }
 
     #[test]
