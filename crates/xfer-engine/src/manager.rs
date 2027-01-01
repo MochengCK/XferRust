@@ -2031,6 +2031,11 @@ impl TaskManager {
                 sh.completed = t["completedLength"].as_u64().unwrap_or(0);
                 sh.total_len = t["totalLength"].as_u64();
                 sh.file_len = sh.total_len.unwrap_or(0);
+                // 恢复累计已上传字节（暂停做种/重启后恢复上传与分享率）
+                let uploaded_length = t["uploadedLength"].as_u64().unwrap_or(0);
+                sh.uploaded = uploaded_length;
+                task.uploaded_atomic
+                    .store(uploaded_length, Ordering::Relaxed);
                 // 恢复累计活跃时长（暂停任务重启后已用时不丢）
                 sh.active_ms = t["elapsedMs"].as_u64().unwrap_or(0);
                 sh.active_since = None;
@@ -2131,6 +2136,8 @@ impl TaskManager {
                     "status": status,
                     "completedLength": s.completed,
                     "totalLength": s.total_len.unwrap_or(0),
+                    // 累计已上传字节：暂停做种/重启续传后恢复，分享率不从零重算
+                    "uploadedLength": s.uploaded,
                     "elapsedMs": s.elapsed_ms,
                     "finishedAt": s.finished_at,
                     // 平均速度累计（active 阶段字节与时长），重启续传后均值不漂移
@@ -7506,6 +7513,9 @@ async fn drive_bt_download(
         (None, Some(ih)) => TorrentEngine::new_magnet(ih, cfg).map_err(TaskFailure::Bt)?,
         _ => return Err(TaskFailure::Bt("BT 任务缺少元信息或磁力 info_hash".into())),
     };
+    // 暂停恢复 / 重启续传：新引擎的上传计数从 0 起步，把此前累计值作为基数注入，
+    // 保证「已上传」与分享率（以及做种分享率上限判断）连续累计而不是从零重算。
+    engine.add_uploaded_base(task.uploaded_live());
     // 注册活动引擎：全局/任务级限速变更时据此下发（任务结束在下方移除）
     _mgr.bt_engines
         .lock()
@@ -7538,6 +7548,7 @@ async fn drive_bt_download(
             loop {
                 iv.tick().await;
                 let p = engine.progress();
+                let uploaded_now = engine.uploaded();
                 let verifying = engine.is_verifying();
                 let peers = engine.peers_info();
                 let conn_count = peers.iter().filter(|p| p.connected).count();
@@ -7563,6 +7574,7 @@ async fn drive_bt_download(
                         sh.file_len = p.total;
                     }
                     sh.connections = conn_count;
+                    sh.uploaded = uploaded_now;
                 }
                 // 无锁同步：speed_ticker / snapshot / stat_raw 优先读原子值
                 // 同上：布局未知前 / 已有数据校验期间不把进度原子值写低（查询/进度条读它）
@@ -7572,7 +7584,7 @@ async fn drive_bt_download(
                 task.connections_atomic
                     .store(conn_count as u64, Ordering::Relaxed);
                 task.uploaded_atomic
-                    .store(engine.uploaded(), Ordering::Relaxed);
+                    .store(uploaded_now, Ordering::Relaxed);
                 // 接收字节（字节级实时）：speed_ticker 的速度窗口采样源
                 let received_now = engine.received_total();
                 let received_prev = task.received_atomic.swap(received_now, Ordering::Relaxed);
@@ -7692,13 +7704,15 @@ async fn drive_bt_download(
     _mgr.bt_engines.lock().unwrap().remove(&task.gid);
     // 取消时同步一次进度与 peer 快照（避免极快完成的任务未被 1Hz ticker 采样到）
     let p = engine.progress();
+    let uploaded_now = engine.uploaded();
     {
         let mut sh = task.shared.lock().unwrap();
         sh.completed = p.done;
+        sh.uploaded = uploaded_now;
     }
     task.completed_atomic.store(p.done, Ordering::Relaxed);
     task.uploaded_atomic
-        .store(engine.uploaded(), Ordering::Relaxed);
+        .store(uploaded_now, Ordering::Relaxed);
     *task.bt_peers.lock().unwrap() = engine.peers_info();
     // 停机后同步最终位图（完成/暂停时的快照，避免 1Hz ticker 末次采样缺失）
     if let Some(bf) = engine.bitfield() {
@@ -9031,6 +9045,47 @@ mod tests {
             assert_eq!(sh.completed, 4);
             assert_eq!(sh.filename, None);
         }
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_roundtrip_keeps_uploaded_length() {
+        let dir = std::env::temp_dir().join(format!("xfer-uploaded-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session.json");
+        let dl = dir.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::write(
+            &session,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "tasks": [{
+                    "gid": "abcdef0123456789",
+                    "uris": ["http://example.com/f.bin"],
+                    "dir": dl.to_string_lossy(),
+                    "out": "f.bin",
+                    "options": {},
+                    "status": "paused",
+                    "completedLength": 1024,
+                    "totalLength": 1024,
+                    "uploadedLength": 256,
+                    "path": dl.join("f.bin").to_string_lossy()
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mgr = TaskManager::start_with_session(None, None, session);
+        let gid = Gid::from("abcdef0123456789");
+        let task = mgr.task_of(&gid).unwrap();
+        assert_eq!(task.status(), Status::Paused);
+        assert_eq!(task.uploaded_live(), 256, "暂停任务重启后应恢复已上传字节");
+        let snap = snapshot(&task);
+        assert_eq!(snap.uploaded, 256);
+        // 会话再次序列化时也要继续带上，避免下一次重启丢失
+        let saved = mgr.session_json();
+        assert_eq!(saved["tasks"][0]["uploadedLength"], json!(256));
         drop(mgr);
         let _ = std::fs::remove_dir_all(&dir);
     }

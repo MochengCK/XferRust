@@ -4016,6 +4016,16 @@ impl TorrentEngine {
         self.uploaded_bytes.load(Ordering::Relaxed)
     }
 
+    /// 注入此前运行/上一次会话累计的上传字节基数。
+    ///
+    /// 暂停恢复或重启续传会新建引擎，内部 `uploaded_bytes` 从 0 开始计数；
+    /// 不继承历史累计会导致已上传量和分享率清零重算。
+    pub fn add_uploaded_base(&self, base: u64) {
+        if base > 0 {
+            self.uploaded_bytes.fetch_add(base, Ordering::Relaxed);
+        }
+    }
+
     /// Weft W2：经 ut_weft 微块路径接收并验真落盘的块数（诊断/测试）。
     pub fn weft_micro_received(&self) -> u64 {
         self.weft_micro_received.load(Ordering::Relaxed)
