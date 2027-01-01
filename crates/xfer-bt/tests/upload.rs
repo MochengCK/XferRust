@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,11 +13,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use sha1::{Digest, Sha1};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use xfer_bencode::{bytes, dict, encode, int, parse_torrent, TorrentMeta};
+use xfer_bencode::{
+    block_hash, block_proof, bytes, dict, encode, encode_hashes, int, merkle_root,
+    merkle_root_padded, parse_torrent, TorrentMeta, Value, V2_BLOCK_SIZE,
+};
+use xfer_bt::message::{encode_handshake, Message, PeerReader};
+use xfer_bt::weft_relay::WeftMessage;
 use xfer_bt::{TorrentConfig, TorrentEngine};
-use xfer_types::PeerId;
+use xfer_types::{InfoHash, PeerId};
 
 const PIECE_LEN: usize = 64 * 1024;
 
@@ -454,4 +461,337 @@ async fn utp_engine_to_engine_transfer() {
     cancel.cancel();
     let _ = std::fs::remove_dir_all(&seed_dir);
     let _ = std::fs::remove_dir_all(&leech_dir);
+}
+
+/// 构造 BEP 52 hybrid 单文件种子（v1 pieces + v2 file tree + piece layers）。
+/// 数据须为 piece_len 的整数倍，使每个 v1 片都是可映射到 v2 的满片。
+fn make_hybrid_torrent_bytes(
+    file_name: &str,
+    data: &[u8],
+    piece_len: usize,
+    tracker_url: &str,
+) -> Vec<u8> {
+    assert!(piece_len >= V2_BLOCK_SIZE && piece_len % V2_BLOCK_SIZE == 0);
+    assert_eq!(data.len() % piece_len, 0, "测试数据须整片对齐");
+    let blocks_per_piece = piece_len / V2_BLOCK_SIZE;
+    let mut v1_pieces = Vec::new();
+    let mut piece_hashes = Vec::new();
+    for chunk in data.chunks(piece_len) {
+        let mut h = Sha1::new();
+        h.update(chunk);
+        v1_pieces.extend_from_slice(&h.finalize());
+        let leaves: Vec<[u8; 32]> = chunk.chunks(V2_BLOCK_SIZE).map(block_hash).collect();
+        assert_eq!(leaves.len(), blocks_per_piece);
+        piece_hashes.push(merkle_root(&leaves).unwrap());
+    }
+    let pad_piece = merkle_root(&vec![[0u8; 32]; blocks_per_piece]).unwrap();
+    let root = merkle_root_padded(&piece_hashes, pad_piece).unwrap();
+    let layers = encode_hashes(&piece_hashes);
+    let info = dict(BTreeMap::from([
+        (b"name".to_vec(), bytes(file_name)),
+        (b"piece length".to_vec(), int(piece_len as i64)),
+        (b"length".to_vec(), int(data.len() as i64)),
+        (b"pieces".to_vec(), bytes(v1_pieces)),
+        (b"meta version".to_vec(), int(2)),
+        (
+            b"file tree".to_vec(),
+            dict(BTreeMap::from([(
+                file_name.as_bytes().to_vec(),
+                dict(BTreeMap::from([(
+                    b"".to_vec(),
+                    dict(BTreeMap::from([
+                        (b"length".to_vec(), int(data.len() as i64)),
+                        (b"pieces root".to_vec(), bytes(root)),
+                    ])),
+                )])),
+            )])),
+        ),
+    ]));
+    let top = BTreeMap::from([
+        (b"announce".to_vec(), bytes(tracker_url)),
+        (b"info".to_vec(), info),
+        (
+            b"piece layers".to_vec(),
+            dict(BTreeMap::from([(root.to_vec(), bytes(layers))])),
+        ),
+    ]);
+    encode(&Value::Dict(top))
+}
+
+/// Weft W2 端到端：hybrid 种子（64 KiB 片 = 4 个 16 KiB 块）× 2 片，
+/// seed 引擎与 leech 引擎都协商 ut_weft；leech 必须以 `mg`/`mb` 拿到并
+/// 通过 Merkle 证明验真的 8 个微块（而不是回退标准 v1 request）。
+#[tokio::test]
+async fn weft_w2_hybrid_engine_to_engine_uses_verified_micro_blocks() {
+    let piece_len = 64 * 1024usize;
+    let data: Vec<u8> = (0..(2 * piece_len))
+        .map(|i| (i.wrapping_mul(131) % 251) as u8)
+        .collect();
+    let (taddr, seed_ref) = start_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let tb = make_hybrid_torrent_bytes("data.bin", &data, piece_len, &tracker_url);
+    let meta = parse_torrent(&tb).expect("hybrid 种子应解析成功");
+    assert_eq!(
+        meta.v2.as_ref().map(|v| v.mapped_piece_count()),
+        Some(2),
+        "两片都应映射到 v2 片哈希"
+    );
+
+    let base = std::env::temp_dir().join(format!("xfer-bt-w2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let seed_dir = base.join("seed");
+    let leech_dir = base.join("leech");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::create_dir_all(&leech_dir).unwrap();
+
+    let (seed_engine, seed_cancel) = spawn_seed(
+        meta.clone(),
+        &data,
+        &seed_dir,
+        &seed_ref,
+        0,
+        xfer_bt::EncryptionMode::PlaintextOnly,
+        xfer_bt::BtProtocol::TcpOnly,
+    )
+    .await;
+
+    let cfg = make_config(
+        &meta,
+        &leech_dir,
+        2,
+        0,
+        false,
+        xfer_bt::EncryptionMode::PlaintextOnly,
+        xfer_bt::BtProtocol::TcpOnly,
+    );
+    let leech = TorrentEngine::new(meta.clone(), cfg).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        leech.clone().run(CancellationToken::new()),
+    )
+    .await
+    .expect("W2 hybrid 下载超时")
+    .expect("W2 hybrid 下载失败");
+
+    let out = std::fs::read(leech_dir.join("data.bin")).unwrap();
+    assert_eq!(out, data, "W2 微片下载结果必须逐字节一致");
+    assert_eq!(
+        leech.weft_micro_received(),
+        8,
+        "128 KiB = 8 个 16 KiB 块，且必须全部经 ut_weft mb 验真交付"
+    );
+    assert!(
+        seed_engine.weft_micro_served() >= 8,
+        "seed 端必须经 ut_weft mg 响应发出至少 8 个带 Merkle 证明的微块（实际 {}）",
+        seed_engine.weft_micro_served()
+    );
+
+    seed_cancel.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Weft W2 裸 peer：只说 BEP 10 扩展握手（ut_weft=4）+ bitfield + BAS，
+/// **不发送 Unchoke**，因此引擎不会为它建立 W1 租约，只能通过 BAS→mg→mb
+/// 的外部交付路径收块。首个 mg 故意回篡改数据，验证引擎拒收后能重试。
+async fn serve_weft_raw_peer(
+    mut stream: tokio::net::TcpStream,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    data: Arc<Vec<u8>>,
+    piece_len: usize,
+    request_count: Arc<AtomicUsize>,
+) {
+    let mut reader = PeerReader::new();
+    let hs = loop {
+        match reader.read_handshake(&mut stream).await {
+            Ok(Some(h)) => break h,
+            Ok(None) => continue,
+            Err(_) => return,
+        }
+    };
+    if hs.info_hash != info_hash {
+        return;
+    }
+    if stream
+        .write_all(&encode_handshake(&info_hash, &peer_id))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let ext_payload = encode(&Value::Dict(BTreeMap::from([(
+        b"m".to_vec(),
+        Value::Dict(BTreeMap::from([(
+            b"ut_weft".to_vec(),
+            Value::Int(4),
+        )])),
+    )])));
+    if stream
+        .write_all(
+            &Message::Extended {
+                ext_id: 0,
+                payload: ext_payload,
+            }
+            .encode(),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let n_pieces = data.len().div_ceil(piece_len);
+    let mut bf = vec![0u8; n_pieces.div_ceil(8)];
+    for i in 0..n_pieces {
+        bf[i / 8] |= 0x80 >> (i % 8);
+    }
+    if stream.write_all(&Message::Bitfield(bf).encode()).await.is_err() {
+        return;
+    }
+    let blocks_per_piece = piece_len / V2_BLOCK_SIZE;
+    let mut bits = vec![0u8; blocks_per_piece.div_ceil(8)];
+    for b in 0..blocks_per_piece {
+        bits[b / 8] |= 0x80 >> (b % 8);
+    }
+    for piece in 0..n_pieces as u32 {
+        let payload = WeftMessage::Bas {
+            piece,
+            bits: bits.clone(),
+        }
+        .encode_payload();
+        if stream
+            .write_all(&Message::Extended { ext_id: 4, payload }.encode())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let mut sent_bad_once = false;
+    let mut valid_sent = 0usize;
+    loop {
+        let msg = match tokio::time::timeout(
+            Duration::from_secs(10),
+            reader.read_message(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(Some(m))) => m,
+            _ => break,
+        };
+        let Message::Extended { ext_id: 4, payload } = msg else {
+            continue;
+        };
+        let Some(WeftMessage::Get { piece, block }) = WeftMessage::decode_payload(&payload) else {
+            continue;
+        };
+        request_count.fetch_add(1, Ordering::SeqCst);
+        let piece_start = piece as usize * piece_len;
+        let off = piece_start + block as usize * V2_BLOCK_SIZE;
+        if off + V2_BLOCK_SIZE > data.len() {
+            continue;
+        }
+        let mut blk = data[off..off + V2_BLOCK_SIZE].to_vec();
+        if !sent_bad_once {
+            sent_bad_once = true;
+            blk[0] ^= 0xFF; // 首次故意回错数据
+        } else {
+            valid_sent += 1;
+        }
+        let leaves: Vec<[u8; 32]> = data[piece_start..piece_start + piece_len]
+            .chunks(V2_BLOCK_SIZE)
+            .map(block_hash)
+            .collect();
+        let proof = block_proof(&leaves, block as usize).unwrap();
+        let resp = WeftMessage::Block {
+            piece,
+            block,
+            data: blk,
+            proof: encode_hashes(&proof),
+        }
+        .encode_payload();
+        if stream
+            .write_all(&Message::Extended { ext_id: 4, payload: resp }.encode())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if valid_sent >= n_pieces * blocks_per_piece {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            break;
+        }
+    }
+}
+
+/// Weft W2 中继路径端到端（BAS + mg/mb 外部交付，不依赖 W1 租约）：
+/// 裸 peer 不 unchoke，只用 BAS 通告完整位图；引擎必须主动发 mg；
+/// 首个 mb 故意篡改数据，引擎必须拒收并重试；最终 8 个微块全部验真落盘，
+/// 文件逐字节一致。
+#[tokio::test]
+async fn weft_w2_external_relay_via_bas_rejects_tampered_block_and_retries() {
+    let piece_len = 64 * 1024usize;
+    let data: Vec<u8> = (0..(2 * piece_len))
+        .map(|i| (i.wrapping_mul(67) % 251) as u8)
+        .collect();
+    let (taddr, tracker_ref) = start_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let tb = make_hybrid_torrent_bytes("data.bin", &data, piece_len, &tracker_url);
+    let meta = parse_torrent(&tb).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    *tracker_ref.write().unwrap() = Some(peer_addr);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let reqs2 = reqs.clone();
+    let data_arc = Arc::new(data.clone());
+    let ih = InfoHash::from_bytes(&meta.info_hash);
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            serve_weft_raw_peer(
+                stream,
+                ih,
+                PeerId::azureus_prefix(&[77u8; 12]),
+                data_arc,
+                piece_len,
+                reqs2,
+            )
+            .await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("xfer-bt-w2-relay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = make_config(
+        &meta,
+        &dir,
+        2,
+        0,
+        false,
+        xfer_bt::EncryptionMode::PlaintextOnly,
+        xfer_bt::BtProtocol::TcpOnly,
+    );
+    let leech = TorrentEngine::new(meta.clone(), cfg).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        leech.clone().run(CancellationToken::new()),
+    )
+    .await
+    .expect("W2 外部中继下载超时")
+    .expect("W2 外部中继下载失败");
+
+    let out = std::fs::read(dir.join("data.bin")).unwrap();
+    assert_eq!(out, data, "BAS 外部中继下载结果必须逐字节一致");
+    assert_eq!(
+        leech.weft_micro_received(),
+        8,
+        "8 个块必须全部经 Merkle 验真后外部交付（篡改块不得计入）"
+    );
+    assert!(
+        reqs.load(Ordering::SeqCst) >= 9,
+        "首个被篡改的 mb 拒收后必须重发 mg 重试（实际请求数 {}）",
+        reqs.load(Ordering::SeqCst)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

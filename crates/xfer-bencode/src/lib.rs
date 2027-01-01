@@ -7,11 +7,16 @@
 
 mod magnet;
 mod torrent;
+mod v2;
 
 use std::collections::BTreeMap;
 
 pub use magnet::{parse_magnet, Magnet};
 pub use torrent::{parse_info_bytes, parse_torrent, FileEntry, Info, TorrentMeta};
+pub use v2::{
+    block_hash, block_proof, decode_hashes, encode_hashes, merkle_root, merkle_root_padded,
+    verify_block_proof, V2File, V2Meta, V2_BLOCK_SIZE, V2_HASH_LEN,
+};
 
 /// 顶层字典成员的值字节区间（torrent 解析提取 info 原始字节用）。
 pub type DictRanges = std::collections::BTreeMap<Vec<u8>, (usize, usize)>;

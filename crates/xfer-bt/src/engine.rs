@@ -47,6 +47,7 @@ use crate::tracker::{
     announce, announce_via_ipv6, has_global_ipv6_route, AnnounceRequest, AnnounceResponse,
 };
 use crate::weft::{self, WeftLeases};
+use crate::weft_relay::{bitset_get, bitset_len, WeftMessage, WeftRelay, UT_WEFT_EXT_ID};
 
 /// 统一 peer 流：明文 TCP 或 MSE 加密流。
 /// EncryptedStream 已实现 AsyncRead + AsyncWrite，可直接传递给 PeerReader。
@@ -817,6 +818,10 @@ pub struct PeerState {
     pub ut_holepunch_id: u8,
     /// 本端为对端分配的 ut_holepunch 扩展消息 ID。
     pub our_ut_holepunch_id: u8,
+    /// 对端 ut_weft（Weft W2 微片中继）扩展消息 ID（0 = 未协商/不支持）。
+    pub ut_weft_id: u8,
+    /// 本端为对端分配的 ut_weft 扩展消息 ID。
+    pub our_ut_weft_id: u8,
     /// Allowed Fast 集合（对端允许我们快速下载的片索引）。
     pub allowed_fast_set: HashSet<u32>,
     /// 本端已向对端发送的 Allowed Fast 集合。
@@ -999,6 +1004,13 @@ struct PeerCtx {
     choked_since: Option<Instant>,
     /// 全引擎共用的"已缓冲字节"计数器（跨界片缓冲的配额）。
     buffered_gauge: Arc<AtomicU64>,
+    /// W2：经 ut_weft `mg` 发出、期望 `mb` 响应的 W1 租约块 `(片号, 字节偏移)`。
+    weft_inflight: HashSet<(u32, u32)>,
+    /// W2：根据对端 `bas` 位图发出的微块请求 `(片号, 块下标)` → 发出时间。
+    /// 独立于 W1 租约表，用于抢在整片完成前从其他 leecher 的中继库存取块。
+    relay_requests: HashMap<(u32, u32), Instant>,
+    /// W2：对端各片的已验证块位图（`bas` 缓存）。
+    relay_have: HashMap<u32, Vec<u8>>,
 }
 
 impl PeerCtx {
@@ -1275,6 +1287,11 @@ pub struct TorrentEngine {
     metadata: Mutex<MetadataAccum>,
     /// Weft W1 块级租约表（替代旧的整片独占 `assigned` 集合）。
     weft: Mutex<WeftLeases>,
+    /// W2：已验证微块的中继库存（供 ut_weft `mb` 转发）。
+    weft_relay: Mutex<WeftRelay>,
+    /// W2：满片块哈希缓存（片号 → 各 16KiB 块 SHA-256），用于按需生成
+    /// `mb` 的 Merkle 证明；片完成/重置/库存淘汰时清理，最多缓存 64 片。
+    relay_piece_hashes: Mutex<HashMap<u32, Arc<Vec<[u8; 32]>>>>,
     /// 待连接 peer 地址及其来源。
     pending: Mutex<HashMap<SocketAddr, PeerSource>>,
     peers: RwLock<HashMap<SocketAddr, Arc<PeerCell>>>,
@@ -1306,6 +1323,10 @@ pub struct TorrentEngine {
     ul_limit: AtomicU64,
     /// 累计上传字节数（实际发出的 piece 数据）。
     uploaded_bytes: AtomicU64,
+    /// 经 ut_weft 微块路径**接收并验真落盘**的块数（W2 诊断/测试）。
+    weft_micro_received: AtomicU64,
+    /// 经 ut_weft 微块路径**发出**的块数（W2 诊断/测试）。
+    weft_micro_served: AtomicU64,
     /// 本轮运行累计**接收**的字节数（实际收到的 piece 块，含未落盘）。
     /// 任务级瞬时速度采样源：BT 按片落盘（done_bytes 片级粒度），
     /// 低速率下某秒可能 0 片完成 → 按完成字节采样会把速度窗口
@@ -1526,6 +1547,8 @@ impl TorrentEngine {
             verifying: AtomicBool::new(verify_existing),
             metadata: Mutex::new(MetadataAccum::default()),
             weft: Mutex::new(WeftLeases::new()),
+            weft_relay: Mutex::new(WeftRelay::default()),
+            relay_piece_hashes: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -1539,6 +1562,8 @@ impl TorrentEngine {
             dl_limit: AtomicU64::new(download_limit),
             ul_limit: AtomicU64::new(upload_limit),
             uploaded_bytes: AtomicU64::new(0),
+            weft_micro_received: AtomicU64::new(0),
+            weft_micro_served: AtomicU64::new(0),
             received_bytes: AtomicU64::new(0),
             peer_kick: Notify::new(),
             announce_busy: AtomicBool::new(false),
@@ -1611,6 +1636,8 @@ impl TorrentEngine {
             verifying: AtomicBool::new(false),
             metadata: Mutex::new(MetadataAccum::default()),
             weft: Mutex::new(WeftLeases::new()),
+            weft_relay: Mutex::new(WeftRelay::default()),
+            relay_piece_hashes: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -1624,6 +1651,8 @@ impl TorrentEngine {
             dl_limit: AtomicU64::new(download_limit),
             ul_limit: AtomicU64::new(upload_limit),
             uploaded_bytes: AtomicU64::new(0),
+            weft_micro_received: AtomicU64::new(0),
+            weft_micro_served: AtomicU64::new(0),
             received_bytes: AtomicU64::new(0),
             peer_kick: Notify::new(),
             announce_busy: AtomicBool::new(false),
@@ -3370,6 +3399,8 @@ impl TorrentEngine {
                 our_ut_metadata_id: UT_METADATA_EXT_ID,
                 ut_holepunch_id: 0,
                 our_ut_holepunch_id: UT_HOLEPUNCH_EXT_ID,
+            ut_weft_id: 0,
+            our_ut_weft_id: UT_WEFT_EXT_ID,
                 allowed_fast_set: HashSet::new(),
                 am_allowed_fast_set: HashSet::new(),
                 last_data_transfer: now,
@@ -3960,6 +3991,16 @@ impl TorrentEngine {
     /// 累计上传字节数（实际发出的 piece 数据）。
     pub fn uploaded(&self) -> u64 {
         self.uploaded_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Weft W2：经 ut_weft 微块路径接收并验真落盘的块数（诊断/测试）。
+    pub fn weft_micro_received(&self) -> u64 {
+        self.weft_micro_received.load(Ordering::Relaxed)
+    }
+
+    /// Weft W2：经 ut_weft 微块路径发出的块数（诊断/测试）。
+    pub fn weft_micro_served(&self) -> u64 {
+        self.weft_micro_served.load(Ordering::Relaxed)
     }
 
     /// 本轮运行累计接收字节数（实际收到的 piece 块，字节级实时）。
@@ -5219,6 +5260,7 @@ impl TorrentEngine {
                         for (piece, block) in &outcome.revoked {
                             let begin = *block * BLOCK_SIZE;
                             if ctx.in_flight.remove(&(*piece, begin)) {
+                                ctx.weft_inflight.remove(&(*piece, begin));
                                 let len = {
                                     let guard = self.store.lock().unwrap();
                                     guard
@@ -5255,11 +5297,19 @@ impl TorrentEngine {
                             self.fill_pipeline(stream, ctx).await?;
                         }
                     }
+                    // W2：清理超过 3s 未响应的 BAS 微块请求，避免槽位泄漏；
+                    // 同时继续从仍有效的 BAS 位图补发请求。
+                    let now = Instant::now();
+                    ctx.relay_requests
+                        .retain(|_, sent| now.saturating_duration_since(*sent) <= Duration::from_secs(3));
+                    self.pump_relay_requests(stream, ctx).await?;
                 }
                 // 片完成后 `broadcast_have` 立即唤醒：Have 立刻发出去，
                 // 对端才能马上 interested/请求，互惠上传不至于延迟 10 秒。
                 _ = ctx.cell.out_kick.notified() => {
                     self.flush_haves(stream, &ctx.cell).await?;
+                    // 一并唤醒跨会话扩展消息队列（W2 bas 广播 / holepunch 转发）
+                    self.flush_ext_queue(stream, &ctx.cell).await?;
                 }
                 _ = choke_timer.tick() => {
                     // Choking 算法决策
@@ -5287,6 +5337,7 @@ impl TorrentEngine {
                         if since.elapsed() > grace {
                             self.release_all_pieces(&ctx.cell);
                             ctx.in_flight.clear();
+                            ctx.weft_inflight.clear();
                             ctx.cell
                                 .in_flight
                                 .store(ctx.in_flight.len(), Ordering::Relaxed);
@@ -5423,6 +5474,7 @@ impl TorrentEngine {
                             // 只处理确实在途的请求：伪造的 Reject 不能
                             // 反复推高 stale_count 触发误判换节点。
                             if ctx.in_flight.remove(&(index, begin)) {
+                                ctx.weft_inflight.remove(&(index, begin));
                                 ctx.cell
                                     .in_flight
                                     .store(ctx.in_flight.len(), Ordering::Relaxed);
@@ -5484,6 +5536,9 @@ impl TorrentEngine {
                             } else if ext_id == UT_HOLEPUNCH_EXT_ID {
                                 // NAT 穿透打洞（对端用我方广告的 id 发来）
                                 self.handle_holepunch_message(&payload, &ctx.cell);
+                            } else if ext_id == UT_WEFT_EXT_ID {
+                                // Weft W2：v2 微块 Merkle 证明中继（bas/mg/mb/mr）
+                                self.handle_weft_message(stream, ctx, &payload).await?;
                             } else {
                                 self.handle_extension_message(ext_id, &payload, &ctx.cell);
                             }
@@ -5510,6 +5565,10 @@ impl TorrentEngine {
                             // 片归属暂不释放，超过宽限期仍未 unchoke
                             // 才在 choke_timer 分支里归还给其它 peer。
                             ctx.in_flight.clear();
+                            ctx.weft_inflight.clear();
+                            ctx.cell
+                                .in_flight
+                                .store(ctx.in_flight.len(), Ordering::Relaxed);
                             // 宽限期只在「unchoke → choke」这次状态转变时
                             // 起算：已在 choke 状态下重复收到 Choke（不规范，
                             // 但对端确实会发）若每次都重置计时，片归属会被
@@ -5566,6 +5625,10 @@ impl TorrentEngine {
                             if !ctx.in_flight.contains(&(index, begin)) {
                                 continue;
                             }
+                            // 若该块此前用 ut_weft mg 请求，对端却回标准 Piece：
+                            // 视为不支持扩展的降级路径，照常接收（无法中继但
+                            // 最终仍由 v1 SHA-1 校验）；清掉微块标记即可。
+                            ctx.weft_inflight.remove(&(index, begin));
                             let expected_len = {
                                 let guard = self.store.lock().unwrap();
                                 guard.as_ref().and_then(|store| {
@@ -5575,6 +5638,7 @@ impl TorrentEngine {
                             let Some(expected_len) = expected_len else {
                                 tracing::warn!(peer = %ctx.cell.addr, piece = index, begin, "收到越界块响应，忽略");
                                 ctx.in_flight.remove(&(index, begin));
+                                ctx.weft_inflight.remove(&(index, begin));
                                 ctx.cell
                                     .in_flight
                                     .store(ctx.in_flight.len(), Ordering::Relaxed);
@@ -5673,72 +5737,7 @@ impl TorrentEngine {
 
                             let mut force_refill = false;
                             if outcome.piece_complete {
-                                // 只有把片从 Open 切到 Verifying 的唯一调用者负责校验。
-                                let expected = self
-                                    .meta
-                                    .read()
-                                    .unwrap()
-                                    .as_ref()
-                                    .expect("元数据未就绪")
-                                    .info
-                                    .pieces[index as usize];
-                                // 整片数据：跨界片从 ctx 缓冲拼，其余片从磁盘回读
-                                // （刚写的块还在页缓存）。SHA-1 放 blocking 线程池。
-                                let accepted = match self.piece_bytes(ctx, index) {
-                                    Some((data, on_disk)) => {
-                                        match tokio::task::spawn_blocking(move || {
-                                            let ok = verify_piece(&data, &expected);
-                                            (data, ok)
-                                        })
-                                        .await
-                                        {
-                                            Ok((data, true)) => {
-                                                self.accept_piece_verified(index, &data, on_disk)
-                                            }
-                                            Ok((_, false)) => {
-                                                tracing::warn!(
-                                                    piece = index,
-                                                    "片哈希校验失败，重新下载"
-                                                );
-                                                false
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    piece = index,
-                                                    error = %e,
-                                                    "片校验任务失败，重新下载"
-                                                );
-                                                false
-                                            }
-                                        }
-                                    }
-                                    None => false,
-                                };
-                                let already_have = {
-                                    let guard = self.store.lock().unwrap();
-                                    guard
-                                        .as_ref()
-                                        .is_some_and(|store| store.have_piece(index))
-                                };
-                                if accepted || already_have {
-                                    self.weft.lock().unwrap().finish_piece_ok(index);
-                                    // 广播 Have 给所有 peer（BEP 3）
-                                    self.broadcast_have(index);
-                                } else {
-                                    tracing::warn!(
-                                        piece = index,
-                                        "片校验未通过，整片重置并重新租出"
-                                    );
-                                    self.weft.lock().unwrap().reset_piece(index);
-                                }
-                                // 仅清理本连接上该片的在途与缓冲；其他连接的在途由
-                                // 租约所有权检查自然失效（迟到块会被忽略）。
-                                ctx.in_flight.retain(|&(pi, _)| pi != index);
-                                ctx.cell
-                                    .in_flight
-                                    .store(ctx.in_flight.len(), Ordering::Relaxed);
-                                ctx.drop_piece_buffers(index, &self.buffered_bytes);
-                                // 整片槽位空出来了，不等水位立即领新块
+                                self.complete_piece_verification(ctx, index).await?;
                                 force_refill = true;
                             }
                             // 水位批量补请求：普通收块只在窗口降到一半时一次性补满。
@@ -5800,6 +5799,12 @@ impl TorrentEngine {
             b"ut_holepunch".to_vec(),
             Value::Int(UT_HOLEPUNCH_EXT_ID as i64),
         );
+        // Weft W2：声明 ut_weft（v2 微块 Merkle 证明中继），对端据此决定
+        // 是否能用 `mg`/`mb` 走微片请求。
+        m.insert(
+            b"ut_weft".to_vec(),
+            Value::Int(UT_WEFT_EXT_ID as i64),
+        );
         let mut dict = BTreeMap::new();
         dict.insert(b"m".to_vec(), Value::Dict(m));
         dict.insert(
@@ -5860,12 +5865,29 @@ impl TorrentEngine {
                             st.ut_holepunch_id = *id as u8;
                             st.our_ut_holepunch_id = UT_HOLEPUNCH_EXT_ID;
                         }
+                        if let Some(Value::Int(id)) = m.get(b"ut_weft".as_slice()) {
+                            // 只接受 1..=255 的合法扩展 id（0 保留给握手）
+                            if *id > 0 && *id <= 255 {
+                                let newly = {
+                                    let mut st = cell.state.lock().unwrap();
+                                    let newly = st.ut_weft_id != *id as u8;
+                                    st.ut_weft_id = *id as u8;
+                                    st.our_ut_weft_id = UT_WEFT_EXT_ID;
+                                    newly
+                                };
+                                if newly {
+                                    // 把此前已收到的可中继块位图补给刚协商成功的对端。
+                                    self.send_existing_bas_to(&cell, *id as u8);
+                                }
+                            }
+                        }
                         let st = cell.state.lock().unwrap();
                         tracing::debug!(
                             peer = %cell.addr,
                             ut_pex_id = st.ut_pex_id,
                             ut_metadata_id = st.ut_metadata_id,
                             ut_holepunch_id = st.ut_holepunch_id,
+                            ut_weft_id = st.ut_weft_id,
                             "对端扩展握手完成"
                         );
                     }
@@ -7288,6 +7310,7 @@ impl TorrentEngine {
         if !stale.is_empty() {
             for key in stale {
                 ctx.in_flight.remove(&key);
+                ctx.weft_inflight.remove(&key);
             }
             ctx.cell
                 .in_flight
@@ -7323,6 +7346,78 @@ impl TorrentEngine {
         }
     }
 
+    /// 完成一片的唯一校验流程：回读整片 → SHA-1 → 落库/广播或整片重置。
+    ///
+    /// 调用者必须已经通过 Weft 租约表把该片从 `Open` 切到 `Verifying`
+    /// （即 `DeliveryOutcome::piece_complete == true`），保证同一片只有一个
+    /// 校验者。W2 的微片路径与 W1 标准块路径共用本函数。
+    async fn complete_piece_verification(
+        self: &Arc<Self>,
+        ctx: &mut PeerCtx,
+        index: u32,
+    ) -> Result<(), String> {
+        let expected = self
+            .meta
+            .read()
+            .unwrap()
+            .as_ref()
+            .expect("元数据未就绪")
+            .info
+            .pieces[index as usize];
+        // 整片数据：跨界片从 ctx 缓冲拼，其余片从磁盘回读（刚写的块还在
+        // 页缓存）。SHA-1 放 blocking 线程池，避免阻塞 tokio worker。
+        let accepted = match self.piece_bytes(ctx, index) {
+            Some((data, on_disk)) => {
+                match tokio::task::spawn_blocking(move || {
+                    let ok = verify_piece(&data, &expected);
+                    (data, ok)
+                })
+                .await
+                {
+                    Ok((data, true)) => self.accept_piece_verified(index, &data, on_disk),
+                    Ok((_, false)) => {
+                        tracing::warn!(piece = index, "片哈希校验失败，重新下载");
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!(piece = index, error = %e, "片校验任务失败，重新下载");
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        let already_have = {
+            let guard = self.store.lock().unwrap();
+            guard
+                .as_ref()
+                .is_some_and(|store| store.have_piece(index))
+        };
+        if accepted || already_have {
+            self.weft.lock().unwrap().finish_piece_ok(index);
+            // 片已完成：微块中继库存与证明缓存不再需要（后续 mg 走整片磁盘路径）
+            self.weft_relay.lock().unwrap().drop_piece(index);
+            self.relay_piece_hashes.lock().unwrap().remove(&index);
+            // 广播 Have 给所有 peer（BEP 3）
+            self.broadcast_have(index);
+        } else {
+            tracing::warn!(piece = index, "片校验未通过，整片重置并重新租出");
+            self.weft.lock().unwrap().reset_piece(index);
+            self.weft_relay.lock().unwrap().drop_piece(index);
+            self.relay_piece_hashes.lock().unwrap().remove(&index);
+        }
+        // 仅清理本连接上该片的在途与缓冲；其他连接的在途由租约所有权检查
+        // 自然失效（迟到块会被忽略）。
+        ctx.in_flight.retain(|&(pi, _)| pi != index);
+        ctx.weft_inflight.retain(|&(pi, _)| pi != index);
+        ctx.relay_requests.retain(|&(pi, _), _| pi != index);
+        ctx.cell
+            .in_flight
+            .store(ctx.in_flight.len(), Ordering::Relaxed);
+        ctx.drop_piece_buffers(index, &self.buffered_bytes);
+        Ok(())
+    }
+
     /// 请求流水线填充：为该 peer 当前租约按序补发块请求（保持 pipeline 在途）。
     ///
     /// Weft W1：每个 peer 的在途块来自它在引擎租约表里的块租约；同一片可以
@@ -7333,12 +7428,13 @@ impl TorrentEngine {
         stream: &mut PeerStream,
         ctx: &mut PeerCtx,
     ) -> Result<(), String> {
-        {
+        let peer_weft_id = {
             let st = ctx.cell.state.lock().unwrap();
             if st.choked || !st.we_interested {
                 return Ok(());
             }
-        }
+            st.ut_weft_id
+        };
         let pipeline = *ctx.cell.pipeline.lock().unwrap();
         if ctx.in_flight.len() >= pipeline {
             return Ok(());
@@ -7388,12 +7484,35 @@ impl TorrentEngine {
                     .release_block(ctx.cell.addr, piece, begin / BLOCK_SIZE);
                 continue;
             };
-            // Request: len=13, id=6, index/begin/length 三个 u32。
-            request_batch.extend_from_slice(&13u32.to_be_bytes());
-            request_batch.push(6);
-            request_batch.extend_from_slice(&piece.to_be_bytes());
-            request_batch.extend_from_slice(&begin.to_be_bytes());
-            request_batch.extend_from_slice(&len.to_be_bytes());
+            let block_idx = begin / BLOCK_SIZE;
+            // W2：双方都支持 ut_weft 且该片是 v2 满片（有可信片哈希、可直写）
+            // → 用 `mg` 请求微块，响应 `mb` 自带 Merkle 证明，校验后可立即
+            // 进入中继库存。否则回退标准 BEP 3 request（旧 peer 完全无感）。
+            let use_micro = peer_weft_id != 0
+                && self.v2_piece_hash(piece).is_some()
+                && self.micro_piece_eligible(piece);
+            if use_micro {
+                let payload = WeftMessage::Get {
+                    piece,
+                    block: block_idx,
+                }
+                .encode_payload();
+                request_batch.extend_from_slice(
+                    &Message::Extended {
+                        ext_id: peer_weft_id,
+                        payload,
+                    }
+                    .encode(),
+                );
+                ctx.weft_inflight.insert((piece, begin));
+            } else {
+                // Request: len=13, id=6, index/begin/length 三个 u32。
+                request_batch.extend_from_slice(&13u32.to_be_bytes());
+                request_batch.push(6);
+                request_batch.extend_from_slice(&piece.to_be_bytes());
+                request_batch.extend_from_slice(&begin.to_be_bytes());
+                request_batch.extend_from_slice(&len.to_be_bytes());
+            }
             ctx.in_flight.insert((piece, begin));
             sent = true;
         }
@@ -7540,6 +7659,562 @@ impl TorrentEngine {
             }
         }
         Vec::new()
+    }
+
+    // ---- Weft W2：v2/hybrid 微片 Merkle 验证与 ut_weft 中继 ----
+
+    /// 该 v1 片对应的可信 v2 整片 Merkle 根（仅 hybrid/v2 元数据可用时）。
+    fn v2_piece_hash(&self, piece: u32) -> Option<[u8; 32]> {
+        let guard = self.meta.read().unwrap();
+        let meta = guard.as_ref()?;
+        meta.v2.as_ref()?.piece_hash(piece)
+    }
+
+    /// 该片的 v2 满片块数（16 KiB 块；必须是 2 的幂）。
+    fn v2_full_piece_blocks(&self, piece: u32) -> Option<u32> {
+        self.v2_piece_hash(piece)?;
+        let pl = {
+            let guard = self.meta.read().unwrap();
+            guard.as_ref()?.info.piece_length
+        };
+        if pl < BLOCK_SIZE as u64 || pl % BLOCK_SIZE as u64 != 0 {
+            return None;
+        }
+        let blocks = (pl / BLOCK_SIZE as u64) as u32;
+        if blocks == 0 || !blocks.is_power_of_two() || blocks > (1 << 24) {
+            return None;
+        }
+        Some(blocks)
+    }
+
+    /// 该片当前是否适合走微片请求/中继：有可信 v2 满片哈希、未完成、
+    /// 不需跨文件缓冲、且 v1 片长正好等于完整 piece_length。
+    fn micro_piece_eligible(&self, piece: u32) -> bool {
+        let Some(blocks) = self.v2_full_piece_blocks(piece) else {
+            return false;
+        };
+        let expected_len = blocks as u64 * BLOCK_SIZE as u64;
+        let guard = self.store.lock().unwrap();
+        let Some(store) = guard.as_ref() else {
+            return false;
+        };
+        if store.have_piece(piece) || store.piece_needs_buffer(piece) {
+            return false;
+        }
+        store.piece_len(piece) == expected_len
+    }
+
+    /// 取/构建某满片的所有 16 KiB 块 SHA-256（供按需生成 Merkle 证明）。
+    /// 返回 `(块哈希, 片根)`；片不在盘上 / 元数据不匹配 / 根不一致返回 None。
+    fn piece_block_hashes(
+        &self,
+        piece: u32,
+    ) -> Option<(Arc<Vec<[u8; 32]>>, [u8; 32])> {
+        let root = self.v2_piece_hash(piece)?;
+        if let Some(h) = self.relay_piece_hashes.lock().unwrap().get(&piece).cloned() {
+            return Some((h, root));
+        }
+        let blocks = self.v2_full_piece_blocks(piece)? as usize;
+        let data = {
+            let mut guard = self.store.lock().unwrap();
+            let store = guard.as_mut()?;
+            if !store.have_piece(piece) {
+                return None;
+            }
+            store.read_piece(piece).ok()?
+        };
+        if data.len() != blocks * BLOCK_SIZE as usize {
+            return None;
+        }
+        let hashes: Vec<[u8; 32]> = data
+            .chunks(BLOCK_SIZE as usize)
+            .map(xfer_bencode::block_hash)
+            .collect();
+        if xfer_bencode::merkle_root(&hashes) != Some(root) {
+            tracing::warn!(piece, "v2 片根与盘上数据不一致，拒绝提供微片证明");
+            return None;
+        }
+        let arc = Arc::new(hashes);
+        let mut cache = self.relay_piece_hashes.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(piece, arc.clone());
+        Some((arc, root))
+    }
+
+    /// 向一个刚协商 ut_weft 成功的 peer 补发当前中继库存里已有片的位图。
+    fn send_existing_bas_to(&self, cell: &Arc<PeerCell>, peer_weft_id: u8) {
+        if peer_weft_id == 0 {
+            return;
+        }
+        let pieces: Vec<u32> = self.weft_relay.lock().unwrap().pieces();
+        let mut queued_any = false;
+        for piece in pieces {
+            let Some(piece_blocks) = self.v2_full_piece_blocks(piece) else {
+                continue;
+            };
+            let bits = self.weft_relay.lock().unwrap().bitset(piece, piece_blocks);
+            if bits.is_empty() || bits.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let payload = WeftMessage::Bas { piece, bits }.encode_payload();
+            let mut q = cell.ext_out_queue.lock().unwrap();
+            if q.len() < 4096 {
+                q.push((peer_weft_id, payload));
+                queued_any = true;
+            }
+        }
+        if queued_any {
+            cell.out_kick.notify_one();
+        }
+    }
+
+    /// 把某片的最新已验证块位图广播给所有协商了 ut_weft 的 peer。
+    fn broadcast_bas(&self, piece: u32, piece_blocks: u32) {
+        let bits = self.weft_relay.lock().unwrap().bitset(piece, piece_blocks);
+        if bits.is_empty() || bits.iter().all(|b| *b == 0) {
+            return;
+        }
+        let payload = WeftMessage::Bas { piece, bits }.encode_payload();
+        let cells: Vec<Arc<PeerCell>> = {
+            let peers = self.peers.read().unwrap();
+            peers.values().cloned().collect()
+        };
+        for cell in cells {
+            let (id, queued) = {
+                let st = cell.state.lock().unwrap();
+                if st.ut_weft_id == 0 {
+                    continue;
+                }
+                let mut q = cell.ext_out_queue.lock().unwrap();
+                let queued = q.len() < 4096;
+                if queued {
+                    q.push((st.ut_weft_id, payload.clone()));
+                }
+                (st.ut_weft_id, queued)
+            };
+            let _ = id;
+            if queued {
+                cell.out_kick.notify_one();
+            }
+        }
+    }
+
+    /// 发送跨会话扩展消息队列（out_kick / ext_timer 共用）。
+    async fn flush_ext_queue(
+        &self,
+        stream: &mut PeerStream,
+        cell: &Arc<PeerCell>,
+    ) -> Result<(), String> {
+        let pending: Vec<(u8, Vec<u8>)> = {
+            let mut q = cell.ext_out_queue.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for (ext_id, payload) in pending {
+            stream
+                .write_all(&Message::Extended { ext_id, payload }.encode())
+                .await
+                .map_err(|e| format!("扩展消息发送失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 处理一条 ut_weft 扩展消息（bas / mg / mb / mr）。
+    async fn handle_weft_message(
+        self: &Arc<Self>,
+        stream: &mut PeerStream,
+        ctx: &mut PeerCtx,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        // 必须双方都协商了 ut_weft（对端扩展 id 非 0）；否则忽略。
+        let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
+        if peer_weft_id == 0 {
+            return Ok(());
+        }
+        let Some(msg) = WeftMessage::decode_payload(payload) else {
+            tracing::debug!(peer = %ctx.cell.addr, "无法解析的 ut_weft 消息");
+            return Ok(());
+        };
+        match msg {
+            WeftMessage::Bas { piece, bits } => {
+                let Some(piece_blocks) = self.v2_full_piece_blocks(piece) else {
+                    return Ok(());
+                };
+                if bits.len() != bitset_len(piece_blocks) || !self.micro_piece_eligible(piece) {
+                    return Ok(());
+                }
+                ctx.relay_have.insert(piece, bits);
+                self.pump_relay_requests(stream, ctx).await?;
+            }
+            WeftMessage::Get { piece, block } => {
+                self.serve_weft_get(stream, ctx, piece, block).await?;
+            }
+            WeftMessage::Block {
+                piece,
+                block,
+                data,
+                proof,
+            } => {
+                self.handle_weft_block(stream, ctx, piece, block, data, proof)
+                    .await?;
+            }
+            WeftMessage::Reject { piece, block } => {
+                self.handle_weft_reject(stream, ctx, piece, block).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 依据对端 BAS 位图补发微块请求（每 peer 最多 8 个并发 relay 请求）。
+    async fn pump_relay_requests(
+        self: &Arc<Self>,
+        stream: &mut PeerStream,
+        ctx: &mut PeerCtx,
+    ) -> Result<(), String> {
+        const MAX_RELAY_INFLIGHT: usize = 8;
+        let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
+        if peer_weft_id == 0 || ctx.relay_requests.len() >= MAX_RELAY_INFLIGHT {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut batch: Vec<u8> = Vec::new();
+        let entries: Vec<(u32, Vec<u8>)> = ctx
+            .relay_have
+            .iter()
+            .map(|(p, b)| (*p, b.clone()))
+            .collect();
+        for (piece, bits) in entries {
+            if ctx.relay_requests.len() >= MAX_RELAY_INFLIGHT {
+                break;
+            }
+            let Some(piece_blocks) = self.v2_full_piece_blocks(piece) else {
+                continue;
+            };
+            if bits.len() != bitset_len(piece_blocks) || !self.micro_piece_eligible(piece) {
+                continue;
+            }
+            for block in 0..piece_blocks {
+                if ctx.relay_requests.len() >= MAX_RELAY_INFLIGHT {
+                    break;
+                }
+                if !bitset_get(&bits, block) {
+                    continue;
+                }
+                let begin = block * BLOCK_SIZE;
+                if ctx.in_flight.contains(&(piece, begin))
+                    || ctx.relay_requests.contains_key(&(piece, block))
+                {
+                    continue;
+                }
+                {
+                    let w = self.weft.lock().unwrap();
+                    if w.is_delivered(piece, block) || w.block_owner(piece, block).is_some() {
+                        continue;
+                    }
+                }
+                let payload = WeftMessage::Get { piece, block }.encode_payload();
+                batch.extend_from_slice(
+                    &Message::Extended {
+                        ext_id: peer_weft_id,
+                        payload,
+                    }
+                    .encode(),
+                );
+                ctx.relay_requests.insert((piece, block), now);
+            }
+        }
+        if !batch.is_empty() {
+            stream
+                .write_all(&batch)
+                .await
+                .map_err(|e| format!("发送 ut_weft mg 失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 响应微块请求：优先用已验证中继库存，其次从完整片按需生成证明。
+    async fn serve_weft_get(
+        self: &Arc<Self>,
+        stream: &mut PeerStream,
+        ctx: &mut PeerCtx,
+        piece: u32,
+        block: u32,
+    ) -> Result<(), String> {
+        let payload = if let Some((data, proof)) =
+            self.weft_relay.lock().unwrap().get(piece, block)
+        {
+            WeftMessage::Block {
+                piece,
+                block,
+                data,
+                proof,
+            }
+            .encode_payload()
+        } else if let Some(resp) = self.build_full_piece_micro_block(piece, block) {
+            resp
+        } else {
+            WeftMessage::Reject { piece, block }.encode_payload()
+        };
+        // 服务微块也计入上传字节统计（与 serve_block 的 uploaded_bytes 同源）。
+        if let Some(WeftMessage::Block { data, .. }) = WeftMessage::decode_payload(&payload) {
+            let n = data.len() as u64;
+            self.weft_micro_served.fetch_add(1, Ordering::Relaxed);
+            self.uploaded_bytes.fetch_add(n, Ordering::Relaxed);
+            ctx.cell.uploaded.fetch_add(n, Ordering::Relaxed);
+        }
+        let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
+        stream
+            .write_all(&Message::Extended {
+                ext_id: peer_weft_id,
+                payload,
+            }
+            .encode())
+            .await
+            .map_err(|e| format!("发送 ut_weft 响应失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 若本地已有完整片，读取指定块并生成到片根的 Merkle 证明。
+    fn build_full_piece_micro_block(&self, piece: u32, block: u32) -> Option<Vec<u8>> {
+        let (hashes, _root) = self.piece_block_hashes(piece)?;
+        if block as usize >= hashes.len() {
+            return None;
+        }
+        let proof = xfer_bencode::block_proof(&hashes, block as usize)?;
+        let begin = block * BLOCK_SIZE;
+        let data = {
+            let mut guard = self.store.lock().unwrap();
+            let store = guard.as_mut()?;
+            if !store.have_piece(piece) {
+                return None;
+            }
+            store.read_block(piece, begin, BLOCK_SIZE).ok()?
+        };
+        if xfer_bencode::block_hash(&data) != hashes[block as usize] {
+            return None;
+        }
+        Some(
+            WeftMessage::Block {
+                piece,
+                block,
+                data,
+                proof: xfer_bencode::encode_hashes(&proof),
+            }
+            .encode_payload(),
+        )
+    }
+
+    /// 处理收到的微块 mb：核对请求 → 校验 Merkle 证明 → 写盘 → 交付租约
+    /// 或外部交付 → 记录可转发库存并广播 BAS → 片收齐则 SHA-1 校验。
+    async fn handle_weft_block(
+        self: &Arc<Self>,
+        stream: &mut PeerStream,
+        ctx: &mut PeerCtx,
+        piece: u32,
+        block: u32,
+        data: Vec<u8>,
+        proof: Vec<u8>,
+    ) -> Result<(), String> {
+        let begin = block * BLOCK_SIZE;
+        let leased = ctx.in_flight.contains(&(piece, begin))
+            && ctx.weft_inflight.contains(&(piece, begin));
+        let relayed = ctx.relay_requests.contains_key(&(piece, block));
+        if !leased && !relayed {
+            return Ok(());
+        }
+        let cleanup_missing = |ctx: &mut PeerCtx| {
+            if leased {
+                ctx.in_flight.remove(&(piece, begin));
+                ctx.weft_inflight.remove(&(piece, begin));
+                ctx.cell
+                    .in_flight
+                    .store(ctx.in_flight.len(), Ordering::Relaxed);
+            }
+            if relayed {
+                ctx.relay_requests.remove(&(piece, block));
+            }
+        };
+
+        let Some(piece_hash) = self.v2_piece_hash(piece) else {
+            cleanup_missing(ctx);
+            return Ok(());
+        };
+        let Some(piece_blocks) = self.v2_full_piece_blocks(piece) else {
+            cleanup_missing(ctx);
+            return Ok(());
+        };
+        if block >= piece_blocks || data.len() != BLOCK_SIZE as usize {
+            tracing::warn!(
+                peer = %ctx.cell.addr,
+                piece,
+                block,
+                len = data.len(),
+                "ut_weft mb 块号/长度非法"
+            );
+            cleanup_missing(ctx);
+            return Ok(());
+        }
+        let Some(proof_hashes) = xfer_bencode::decode_hashes(&proof) else {
+            cleanup_missing(ctx);
+            return Ok(());
+        };
+        let expected_depth = piece_blocks.trailing_zeros() as usize;
+        if proof_hashes.len() != expected_depth
+            || !xfer_bencode::verify_block_proof(&data, block, piece_hash, &proof_hashes)
+        {
+            tracing::warn!(
+                peer = %ctx.cell.addr,
+                piece,
+                block,
+                "ut_weft mb Merkle 证明校验失败，忽略该块"
+            );
+            cleanup_missing(ctx);
+            if leased {
+                self.weft
+                    .lock()
+                    .unwrap()
+                    .release_block(ctx.cell.addr, piece, block);
+            }
+            return Ok(());
+        }
+        if !self.micro_piece_eligible(piece) {
+            cleanup_missing(ctx);
+            return Ok(());
+        }
+        // 限速（与标准 Piece 路径同口径；动态限额 > 0 时才消费令牌）。
+        if self.dl_limit.load(Ordering::Relaxed) > 0 {
+            let block_len = data.len() as u64;
+            loop {
+                let wait = self.rate_limiter.lock().unwrap().try_consume(block_len);
+                match wait {
+                    None => break,
+                    Some(dur) => {
+                        if self.shutdown.is_cancelled() {
+                            break;
+                        }
+                        tokio::time::sleep(dur.min(Duration::from_millis(500))).await;
+                    }
+                }
+            }
+        }
+        let blen = data.len() as u64;
+        // 数据直接逐块写盘（微片路径只对非跨界满片开放）。
+        if !self.stage_block(ctx, piece, begin, &data) {
+            cleanup_missing(ctx);
+            return Ok(());
+        }
+        let now = Instant::now();
+        if leased {
+            ctx.in_flight.remove(&(piece, begin));
+            ctx.weft_inflight.remove(&(piece, begin));
+            ctx.cell
+                .in_flight
+                .store(ctx.in_flight.len(), Ordering::Relaxed);
+        }
+        if relayed {
+            ctx.relay_requests.remove(&(piece, block));
+        }
+        let outcome = if leased {
+            let out = self
+                .weft
+                .lock()
+                .unwrap()
+                .on_block_delivered(ctx.cell.addr, piece, block, now);
+            if out.accepted {
+                out
+            } else {
+                // 租约刚好过期/被撤销：块已通过 Merkle 证明且写盘，按外部交付
+                // 尝试保留进度（不重复下载）。
+                self.weft
+                    .lock()
+                    .unwrap()
+                    .on_external_block_delivered(piece, block, now)
+            }
+        } else {
+            self.weft
+                .lock()
+                .unwrap()
+                .on_external_block_delivered(piece, block, now)
+        };
+        if !outcome.accepted {
+            return Ok(());
+        }
+        self.weft_micro_received.fetch_add(1, Ordering::Relaxed);
+        ctx.cell.downloaded.fetch_add(blen, Ordering::Relaxed);
+        self.received_bytes.fetch_add(blen, Ordering::Relaxed);
+        *ctx.cell.last_block_at.lock().unwrap() = now;
+        ctx.stale_count = 0;
+        {
+            let mut st = ctx.cell.state.lock().unwrap();
+            st.last_data_transfer = now;
+        }
+        self.adjust_pipeline(ctx);
+
+        // 进入已验证中继库存；有新块才对支持 ut_weft 的对端广播 BAS。
+        let is_new = self
+            .weft_relay
+            .lock()
+            .unwrap()
+            .record(piece, block, data, proof);
+        if is_new {
+            self.broadcast_bas(piece, piece_blocks);
+        }
+
+        let mut force_refill = false;
+        if outcome.piece_complete {
+            self.complete_piece_verification(ctx, piece).await?;
+            force_refill = true;
+        }
+        // 继续从对端 BAS 拉未请求块（保持中继流水线），再按 W1 水位补租约。
+        self.pump_relay_requests(stream, ctx).await?;
+        let pipeline = *ctx.cell.pipeline.lock().unwrap();
+        if force_refill || refill_due(ctx.in_flight.len(), pipeline) {
+            self.fill_pipeline(stream, ctx).await?;
+        }
+        Ok(())
+    }
+
+    /// 处理微块拒绝 mr：释放请求槽位（租约块退回租约池）并按需补管线。
+    async fn handle_weft_reject(
+        self: &Arc<Self>,
+        stream: &mut PeerStream,
+        ctx: &mut PeerCtx,
+        piece: u32,
+        block: u32,
+    ) -> Result<(), String> {
+        let begin = block * BLOCK_SIZE;
+        let mut changed = false;
+        if ctx.in_flight.remove(&(piece, begin)) {
+            ctx.weft_inflight.remove(&(piece, begin));
+            ctx.cell
+                .in_flight
+                .store(ctx.in_flight.len(), Ordering::Relaxed);
+            self.weft
+                .lock()
+                .unwrap()
+                .release_block(ctx.cell.addr, piece, block);
+            changed = true;
+        }
+        if ctx.relay_requests.remove(&(piece, block)).is_some() {
+            // 对端拒绝该微块请求：把该位从本地 BAS 缓存清掉，避免重复请求。
+            if let Some(bits) = ctx.relay_have.get_mut(&piece) {
+                let i = (block / 8) as usize;
+                if i < bits.len() {
+                    bits[i] &= !(1 << (7 - (block % 8)));
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            let pipeline = *ctx.cell.pipeline.lock().unwrap();
+            if !ctx.cell.state.lock().unwrap().choked
+                && refill_due(ctx.in_flight.len(), pipeline)
+            {
+                self.fill_pipeline(stream, ctx).await?;
+            }
+        }
+        Ok(())
     }
 
 }
@@ -8196,6 +8871,9 @@ impl PeerCtx {
             in_flight: HashSet::new(),
             block_buf: HashMap::new(),
             buffered: HashSet::new(),
+            weft_inflight: HashSet::new(),
+            relay_requests: HashMap::new(),
+            relay_have: HashMap::new(),
             stale_count: 0,
             choked_since: None,
         }
@@ -9041,6 +9719,8 @@ mod tests {
             our_ut_metadata_id: UT_METADATA_EXT_ID,
             ut_holepunch_id: 0,
             our_ut_holepunch_id: UT_HOLEPUNCH_EXT_ID,
+            ut_weft_id: 0,
+            our_ut_weft_id: 0,
             allowed_fast_set: HashSet::new(),
             am_allowed_fast_set: HashSet::new(),
             last_data_transfer: now,
@@ -9386,6 +10066,8 @@ mod tests {
             our_ut_metadata_id: 0,
             ut_holepunch_id: 0,
             our_ut_holepunch_id: 0,
+            ut_weft_id: 0,
+            our_ut_weft_id: 0,
             allowed_fast_set: HashSet::new(),
             am_allowed_fast_set: HashSet::new(),
             last_data_transfer: now,
@@ -9607,6 +10289,7 @@ mod tests {
                 private: false,
             },
             info_hash: [7; 20],
+            v2: None,
             announce: None,
             announce_list: Vec::new(),
             comment: None,
@@ -9680,6 +10363,7 @@ mod tests {
                 private: false,
             },
             info_hash: [8; 20],
+            v2: None,
             announce: None,
             announce_list: Vec::new(),
             comment: None,
@@ -9749,6 +10433,7 @@ mod tests {
                 private: false,
             },
             info_hash: [8; 20],
+            v2: None,
             announce: None,
             announce_list: Vec::new(),
             comment: None,
@@ -9829,6 +10514,7 @@ mod tests {
                 private: false,
             },
             info_hash: [9; 20],
+            v2: None,
             announce: None,
             announce_list: Vec::new(),
             comment: None,
@@ -10048,6 +10734,7 @@ mod tests {
                 private: true,
             },
             info_hash: [3; 20],
+            v2: None,
             announce: None,
             announce_list: Vec::new(),
             comment: None,

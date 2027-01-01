@@ -26,6 +26,8 @@ pub struct TorrentMeta {
     /// ut_metadata（BEP 9）服务端用：对端请求元数据时必须返回 info 字典的
     /// **原始字节**（重新编码可能哈希错位），因此解析时保留原文。
     pub raw_info: Option<Vec<u8>>,
+    /// BEP 52 v2/hybrid 元数据（仅 `meta version == 2` 时存在）。
+    pub v2: Option<crate::V2Meta>,
 }
 
 /// info 字典解析结果。
@@ -87,10 +89,24 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
         h.finalize().into()
     };
 
-    let info = parse_info(
-        dict.get(b"info".as_slice())
-            .ok_or_else(|| "缺少 info 字典".to_string())?,
-    )?;
+    let info_val = dict
+        .get(b"info".as_slice())
+        .ok_or_else(|| "缺少 info 字典".to_string())?;
+    let info = parse_info(info_val)?;
+    let info_dict = info_val
+        .as_dict()
+        .ok_or_else(|| "info 必须是字典".to_string())?;
+    // BEP 52：只有 meta version == 2 才解析 v2/hybrid 元数据；v1 种子保持 None。
+    let v2 = if info_dict.contains_key(b"meta version".as_slice()) {
+        let layers = match dict.get(b"piece layers".as_slice()) {
+            Some(Value::Dict(d)) => Some(d),
+            Some(_) => return Err("piece layers 必须是字典".into()),
+            None => None,
+        };
+        Some(crate::v2::parse_v2_meta(info_dict, &info, layers, true)?)
+    } else {
+        None
+    };
 
     let announce = dict
         .get(b"announce".as_slice())
@@ -135,6 +151,7 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
         creation_date,
         raw_bencode: Some(bytes.to_vec()),
         raw_info: Some(info_bytes.to_vec()),
+        v2,
     })
 }
 
@@ -154,6 +171,16 @@ pub fn parse_info_bytes(bytes: &[u8]) -> Result<TorrentMeta, String> {
         h.finalize().into()
     };
     let info = parse_info(&top)?;
+    let info_dict = top
+        .as_dict()
+        .ok_or_else(|| "info 必须是字典".to_string())?;
+    // info-only（磁力 ut_metadata）没有顶层 piece layers：允许解析 v2 文件树
+    // 与单片文件根，但多片文件要等顶层 piece layers 才能建立片哈希映射。
+    let v2 = if info_dict.contains_key(b"meta version".as_slice()) {
+        Some(crate::v2::parse_v2_meta(info_dict, &info, None, false)?)
+    } else {
+        None
+    };
     Ok(TorrentMeta {
         info,
         info_hash,
@@ -164,6 +191,7 @@ pub fn parse_info_bytes(bytes: &[u8]) -> Result<TorrentMeta, String> {
         creation_date: None,
         raw_bencode: None,
         raw_info: Some(bytes.to_vec()),
+        v2,
     })
 }
 
@@ -176,7 +204,7 @@ pub fn parse_info_bytes(bytes: &[u8]) -> Result<TorrentMeta, String> {
 /// - `/` 与 `\`（路径分隔符，段内出现时中和为字面字符，无法再构造层级）；
 /// - `:`（Windows 盘符 "C:" 与 NTFS 备用数据流）；
 /// - 整段为空 / `.` / `..` / 含 NUL → 整段替换为 `_`（穿越只对整段成立）。
-fn sanitize_segment(seg: &str) -> String {
+pub(crate) fn sanitize_segment(seg: &str) -> String {
     if seg.contains('\0') {
         return "_".to_string();
     }
@@ -215,7 +243,17 @@ fn parse_info(v: &Value) -> Result<Info, String> {
     let pieces_raw = dict
         .get(b"pieces".as_slice())
         .and_then(Value::as_bytes)
-        .ok_or_else(|| "info 缺少 pieces".to_string())?;
+        .ok_or_else(|| {
+            if dict
+                .get(b"meta version".as_slice())
+                .and_then(Value::as_int)
+                == Some(2)
+            {
+                "v2-only 种子（无 v1 pieces）暂不支持；当前支持 hybrid（同时含 v1/v2）".to_string()
+            } else {
+                "info 缺少 pieces".to_string()
+            }
+        })?;
     if pieces_raw.len() % 20 != 0 {
         return Err(format!("pieces 长度 {} 不是 20 的倍数", pieces_raw.len()));
     }

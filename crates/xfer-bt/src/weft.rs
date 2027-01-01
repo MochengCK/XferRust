@@ -341,6 +341,65 @@ impl WeftLeases {
             .is_some_and(|ps| ps.delivered.get(block as usize).copied().unwrap_or(false))
     }
 
+    /// 某块当前是否被某个 peer 的 W1 租约占用（None = 未租出或已交付）。
+    pub fn block_owner(&self, piece: u32, block: u32) -> Option<SocketAddr> {
+        let ps = self.pieces.get(piece as usize)?;
+        if ps.phase != PiecePhase::Open || block >= ps.blocks {
+            return None;
+        }
+        let id = ps.owners[block as usize]?;
+        self.leases.get(&id).map(|l| l.peer)
+    }
+
+    /// 外部微片中继交付一个**已通过 v2 Merkle 证明**的块。
+    ///
+    /// 与 [`Self::on_block_delivered`] 的差别：不要求本端把该块租给了某个
+    /// peer。若该块正被某个 W1 租约占用，会从该租约里撤销此块（其他 peer
+    /// 之后对它的响应会因所有权失效被忽略；租约空则删除）。独占片（跨文件
+    /// 边界走 ctx 缓冲）不支持外部交付，返回 `accepted = false`。
+    pub fn on_external_block_delivered(
+        &mut self,
+        piece: u32,
+        block: u32,
+        now: Instant,
+    ) -> DeliveryOutcome {
+        let Some(ps) = self.pieces.get_mut(piece as usize) else {
+            return DeliveryOutcome::default();
+        };
+        if ps.phase != PiecePhase::Open || ps.exclusive || block >= ps.blocks {
+            return DeliveryOutcome::default();
+        }
+        let bi = block as usize;
+        if ps.delivered[bi] {
+            return DeliveryOutcome::default();
+        }
+        let owner_id = ps.owners[bi].take();
+        let mut remove_lease_id = None;
+        if let Some(id) = owner_id {
+            if let Some(l) = self.leases.get_mut(&id) {
+                l.blocks.retain(|&b| b != block);
+                l.last_progress = now;
+                if l.blocks.is_empty() {
+                    remove_lease_id = Some(id);
+                }
+            }
+        }
+        ps.delivered[bi] = true;
+        ps.delivered_count = ps.delivered_count.saturating_add(1);
+        let now_complete = ps.delivered_count >= ps.blocks && ps.phase == PiecePhase::Open;
+        if now_complete {
+            ps.phase = PiecePhase::Verifying;
+        }
+        if let Some(id) = remove_lease_id {
+            self.remove_lease(id);
+        }
+        DeliveryOutcome {
+            accepted: true,
+            piece_complete: now_complete,
+            exclusive: false,
+        }
+    }
+
     /// 收到一个块：校验它属于 `peer` 的租约且未交付，标记已交付。
     ///
     /// 当收齐整片时把阶段从 `Open` 切到 `Verifying`，且只有完成这次切换的调用
@@ -755,5 +814,55 @@ mod tests {
         );
         // 极低速/零速率：钳到上限 4s
         assert_eq!(lease_timeout(4 * 1024 * 1024, 0), LEASE_TIMEOUT_MAX);
+    }
+
+    #[test]
+    fn external_block_delivery_revokes_owner_and_completes_piece() {
+        let mut w = table(&[(4, false)]);
+        let now = Instant::now();
+        let a = w.lease_blocks(addr(1), 0, 2, now, Duration::from_secs(2));
+        assert_eq!(a.blocks, vec![0, 1]);
+        let _ = w.lease_blocks(addr(2), 0, 2, now, Duration::from_secs(2));
+        assert_eq!(w.block_owner(0, 0), Some(addr(1)));
+
+        // 外部中继交来块 0：租给 peer1 的块 0 必须被撤销，其后的
+        // 标准交付因所有权失效被拒绝，不能重复计数。
+        let d0 = w.on_external_block_delivered(0, 0, now);
+        assert!(d0.accepted && !d0.piece_complete);
+        assert_eq!(w.block_owner(0, 0), None);
+        assert!(!w.on_block_delivered(addr(1), 0, 0, now).accepted);
+        assert_eq!(w.delivered_count(0), 1);
+
+        assert!(!w.on_external_block_delivered(0, 1, now).piece_complete);
+        assert!(!w.on_external_block_delivered(0, 2, now).piece_complete);
+        let last = w.on_external_block_delivered(0, 3, now);
+        assert!(last.accepted && last.piece_complete);
+        assert_eq!(w.phase(0), Some(PiecePhase::Verifying));
+        // 完成后重复中继交付必须被拒绝
+        assert!(!w.on_external_block_delivered(0, 3, now).accepted);
+    }
+
+    #[test]
+    fn external_block_delivery_rejected_for_exclusive_and_leaves_lease_intact() {
+        let mut w = table(&[(2, true)]);
+        let now = Instant::now();
+        let a = w.lease_blocks(addr(1), 0, 2, now, Duration::from_secs(2));
+        assert_eq!(a.blocks, vec![0, 1]);
+        let d = w.on_external_block_delivered(0, 0, now);
+        assert!(!d.accepted);
+        assert_eq!(w.block_owner(0, 0), Some(addr(1)));
+        assert_eq!(w.delivered_count(0), 0);
+        assert_eq!(w.phase(0), Some(PiecePhase::Open));
+    }
+
+    #[test]
+    fn external_block_delivery_without_leases_completes_piece() {
+        let mut w = table(&[(2, false)]);
+        let now = Instant::now();
+        let d0 = w.on_external_block_delivered(0, 0, now);
+        assert!(d0.accepted && !d0.piece_complete);
+        let d1 = w.on_external_block_delivered(0, 1, now);
+        assert!(d1.accepted && d1.piece_complete);
+        assert_eq!(w.phase(0), Some(PiecePhase::Verifying));
     }
 }
