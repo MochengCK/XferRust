@@ -7314,8 +7314,17 @@ impl TorrentEngine {
         let name = meta.info.name.clone();
         let hashes = meta.info.pieces.clone();
         let progress = self.verify_progress.clone();
+        let selected = self.selected_files.lock().unwrap().clone();
         let check = tokio::task::spawn_blocking(move || {
-            verify_existing_files_blocking(dir, name, layout, hashes, wanted, Some(&progress))
+            verify_existing_files_blocking(
+                dir,
+                name,
+                layout,
+                hashes,
+                wanted,
+                selected.as_deref(),
+                Some(&progress),
+            )
         })
         .await
         .unwrap_or_default();
@@ -8762,6 +8771,7 @@ pub fn preview_existing_data(
         layout.clone(),
         meta.info.pieces.clone(),
         None,
+        None,
         progress,
     );
     let file_verified = layout.files_done_bytes(|i| {
@@ -8857,6 +8867,7 @@ fn verify_existing_files_blocking(
     layout: PieceLayout,
     hashes: Vec<[u8; 20]>,
     wanted: Option<PieceMap>,
+    selected: Option<&[usize]>,
     progress: Option<&VerifyProgress>,
 ) -> ExistingVerification {
     let count = layout.piece_count();
@@ -8867,6 +8878,8 @@ fn verify_existing_files_blocking(
     let exists = file_exists_flags(&paths, &layout);
     let lengths: Vec<u64> = layout.files.iter().map(|f| f.length).collect();
     let file_progress = Arc::new(FileVerifyProgress::new(lengths, exists));
+    let selected_set: Option<HashSet<usize>> =
+        selected.map(|s| s.iter().copied().collect());
 
     let mut total_bytes = 0u64;
     let mut total_pieces = 0u32;
@@ -8900,6 +8913,7 @@ fn verify_existing_files_blocking(
             let hashes = &hashes;
             let paths = paths.clone();
             let file_progress = file_progress.clone();
+            let selected_set = selected_set.as_ref();
             scope.spawn(move || {
                 let start = worker as u32 * chunk;
                 let end = (start + chunk).min(count);
@@ -8913,7 +8927,18 @@ fn verify_existing_files_blocking(
                     let len = layout.piece_len(idx);
                     let segments = layout.piece_segments(idx);
                     let covered = read_piece_into(&mut cache, layout, idx, &mut buf);
-                    let ok = covered && verify_piece(&buf, &hashes[idx as usize]);
+                    let mut ok = covered && verify_piece(&buf, &hashes[idx as usize]);
+                    if !covered {
+                        // 只选了部分文件时，跨选/未选文件边界的片在未选文件一侧
+                        // 没有句柄、不会落盘（PieceStore 不为未选文件建文件）。
+                        // 这类片无法独立重算整片 SHA-1，只能要求已选文件一侧
+                        // 被磁盘长度完整覆盖；否则每次重新添加任务都会把该边界片
+                        // 判成未完成，进度退到 99.9x% 并反复重下同一片。
+                        // 如果整片可读但哈希不符（真正损坏），仍按失败处理。
+                        ok = selected_set.is_some_and(|set| {
+                            boundary_piece_selected_covered(&mut cache, &segments, set)
+                        });
+                    }
                     if ok {
                         local.push(idx);
                     }
@@ -8951,6 +8976,34 @@ fn verify_workers(count: u32, total_bytes: u64) -> usize {
         .unwrap_or(1)
         .clamp(2, 8)
         .min(count as usize)
+}
+
+/// 边界片是否可仅按已选文件覆盖判定：所有已选文件分段都必须存在且长度足够，
+/// 同时至少有一个未选文件分段缺失（否则不会走到这里）；没有选中任何分段则返回 false。
+fn boundary_piece_selected_covered(
+    cache: &mut VerifyFileCache,
+    segments: &[(usize, u64, u64)],
+    selected: &HashSet<usize>,
+) -> bool {
+    let mut has_selected = false;
+    let mut has_missing_unselected = false;
+    for &(fi, off, len) in segments {
+        let is_selected = selected.contains(&fi);
+        match cache.file(fi, off + len) {
+            Some(_) => {
+                if is_selected {
+                    has_selected = true;
+                }
+            }
+            None => {
+                if is_selected {
+                    return false;
+                }
+                has_missing_unselected = true;
+            }
+        }
+    }
+    has_selected && has_missing_unselected
 }
 
 /// 读取一片的完整内容（跨文件分段按顺序拼接）。任一文件缺失/短于分段
@@ -10531,6 +10584,7 @@ mod tests {
             hashes.clone(),
             None,
             None,
+            None,
         );
         assert_eq!(partial.pieces, 2);
         assert_eq!(partial.bytes, 4);
@@ -10543,6 +10597,7 @@ mod tests {
             name.to_string(),
             layout,
             hashes,
+            None,
             None,
             None,
         );
@@ -10817,6 +10872,82 @@ mod tests {
         drop(store);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 已有数据校验：只选了部分文件时，跨边界片在未选文件一侧没有落盘，
+    /// 不能因此把整片判失败（否则每次重新添加任务都退回 99.9x% 并重下同一片）；
+    /// 但整片可读且 SHA-1 不符时仍必须判失败，已选文件短于边界分段时也不能放行。
+    #[test]
+    fn verify_selected_file_trusts_boundary_without_unselected_file() {
+        use sha1::{Digest, Sha1};
+        let root = std::env::temp_dir().join(format!(
+            "xfer-bt-verify-selected-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("pack")).unwrap();
+        let hash = |chunk: &[u8]| -> [u8; 20] {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            h.finalize().into()
+        };
+        let layout = PieceLayout::new(
+            4,
+            vec![(vec!["a.bin".into()], 6), (vec!["b.bin".into()], 6)],
+        )
+        .with_multi_file(true);
+        let hashes = vec![hash(b"abcd"), hash(b"efgh"), hash(b"ijkl")];
+        let wanted = layout.wanted_piece_mask(Some(&[0]));
+        let selected = [0usize];
+
+        // 只选 a.bin，b.bin 不存在：片 1 是跨边界片，a 侧覆盖完整 → 继承两片。
+        std::fs::write(root.join("pack/a.bin"), b"abcdef").unwrap();
+        let check = verify_existing_files_blocking(
+            root.clone(),
+            "pack".into(),
+            layout.clone(),
+            hashes.clone(),
+            wanted.clone(),
+            Some(&selected),
+            None,
+        );
+        assert_eq!(check.pieces, 2);
+        assert_eq!(check.bytes, 8);
+        assert_eq!(check.bitfield, vec![0b1100_0000]);
+
+        // 未选文件存在但内容损坏：整片可读，SHA-1 失败，不能走边界片兜底。
+        std::fs::write(root.join("pack/b.bin"), b"ZZ").unwrap();
+        let corrupt = verify_existing_files_blocking(
+            root.clone(),
+            "pack".into(),
+            layout.clone(),
+            hashes.clone(),
+            wanted.clone(),
+            Some(&selected),
+            None,
+        );
+        assert_eq!(corrupt.pieces, 1);
+        assert_eq!(corrupt.bytes, 4);
+        assert_eq!(corrupt.bitfield, vec![0b1000_0000]);
+
+        // 已选文件在边界片内的分段长度不足：不能判定该片通过。
+        std::fs::remove_file(root.join("pack/b.bin")).unwrap();
+        std::fs::write(root.join("pack/a.bin"), b"abcde").unwrap();
+        let truncated = verify_existing_files_blocking(
+            root,
+            "pack".into(),
+            layout,
+            hashes,
+            wanted,
+            Some(&selected),
+            None,
+        );
+        assert_eq!(truncated.pieces, 1);
+        assert_eq!(truncated.bytes, 4);
+        assert_eq!(truncated.bitfield, vec![0b1000_0000]);
     }
 
     /// 大数据走并行校验：坏一片不影响其余片，进度计数覆盖全部片。
