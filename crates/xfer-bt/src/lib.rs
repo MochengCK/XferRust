@@ -16,6 +16,7 @@ pub mod playhead;
 pub mod resume;
 pub mod scheduler;
 pub mod tracker;
+pub mod weft;
 
 pub use antileech::{AntiLeechSnapshot, ClientRule, ClientRuleTarget, IpSet};
 pub use engine::{

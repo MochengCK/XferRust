@@ -399,6 +399,103 @@ async fn download_with_two_seeds_parallel() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 多 seed compact tracker：返回 state 里的全部 peer 地址（用于 W1 同片
+/// 多 peer 块租约的端到端测试）。
+async fn multi_tracker_announce(
+    Query(_q): Query<HashMap<String, String>>,
+    State(peers): State<Arc<RwLock<Vec<SocketAddr>>>>,
+) -> Response {
+    let addrs = peers.read().unwrap().clone();
+    if addrs.is_empty() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "no seed").into_response();
+    }
+    let mut buf = Vec::with_capacity(addrs.len() * 6);
+    for addr in addrs {
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => buf.extend_from_slice(&v4.octets()),
+            std::net::IpAddr::V6(_) => buf.extend_from_slice(&[127, 0, 0, 1]),
+        }
+        buf.extend_from_slice(&addr.port().to_be_bytes());
+    }
+    let resp = dict(BTreeMap::from([
+        (b"interval".to_vec(), int(60)),
+        (b"complete".to_vec(), int(2)),
+        (b"peers".to_vec(), bytes(buf)),
+    ]));
+    ([(header::CONTENT_TYPE, "text/plain")], encode(&resp)).into_response()
+}
+
+async fn start_multi_tracker() -> (SocketAddr, Arc<RwLock<Vec<SocketAddr>>>) {
+    let state: Arc<RwLock<Vec<SocketAddr>>> = Arc::new(RwLock::new(Vec::new()));
+    let app = Router::new()
+        .route("/announce", get(multi_tracker_announce))
+        .with_state(state.clone());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    (addr, state)
+}
+
+fn make_torrent_bytes_with_piece_len(data: &[u8], tracker_url: &str, piece_len: usize) -> Vec<u8> {
+    let pieces: Vec<u8> = data.chunks(piece_len).flat_map(sha1_of).collect();
+    let info = dict(BTreeMap::from([
+        (b"name".to_vec(), bytes("data.bin")),
+        (b"piece length".to_vec(), int(piece_len as i64)),
+        (b"length".to_vec(), int(data.len() as i64)),
+        (b"pieces".to_vec(), bytes(pieces)),
+    ]));
+    let top = dict(BTreeMap::from([
+        (b"announce".to_vec(), bytes(tracker_url)),
+        (b"info".to_vec(), info),
+    ]));
+    encode(&top)
+}
+
+/// Weft W1 端到端：1 MiB 大片（64 个 16 KiB 块）+ 两个 seed 同时返回给客户端。
+/// 客户端对同一片的不同块分别向两个 seed 发 request；两路块写同一文件、
+/// 任一方收齐最后一块后从磁盘回读整片校验，最终文件逐字节一致。
+#[tokio::test]
+async fn weft_two_seeds_download_large_piece_via_block_leases() {
+    let dir = std::env::temp_dir().join(format!("xfer-bt-e2e-weft-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let piece_len = 1024 * 1024usize; // 1 MiB piece = 64 blocks（默认租约 16 块）
+    let data: Vec<u8> = (0..(4 * piece_len + 123))
+        .map(|i| (i.wrapping_mul(197) % 251) as u8)
+        .collect();
+
+    let (taddr, peers_ref) = start_multi_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let tb = make_torrent_bytes_with_piece_len(&data, &tracker_url, piece_len);
+    let meta = meta_of(&tb);
+
+    let seed = Arc::new(Seed {
+        data: Arc::new(data.clone()),
+        piece_len,
+    });
+    let mut addrs = Vec::new();
+    for i in 0..2 {
+        let (sl, saddr) = bind_random().await;
+        addrs.push(saddr);
+        let sid = PeerId::azureus_prefix(&[20 + i as u8; 12]);
+        let s2 = seed.clone();
+        let ih = InfoHash::from_bytes(&meta.info_hash);
+        tokio::spawn(async move {
+            serve_seed(sl, s2, ih, sid).await;
+        });
+    }
+    *peers_ref.write().unwrap() = addrs;
+
+    run_download(meta, &dir).await.expect("两 seed 大片下载应成功");
+    let out = std::fs::read(dir.join("data.bin")).unwrap();
+    assert_eq!(out.len(), data.len());
+    assert_eq!(out, data, "两 seed 并发块租约下载结果必须逐字节一致");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn resume_completed_file_skips_download() {
     let dir = std::env::temp_dir().join(format!("xfer-bt-e2e3-{}", std::process::id()));

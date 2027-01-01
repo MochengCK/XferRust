@@ -38,7 +38,7 @@ use xfer_types::{InfoHash, PeerId, ENGINE_NAME, ENGINE_VERSION};
 
 use crate::antileech::AntiLeechSnapshot;
 use crate::message::{
-    encode_handshake, request_blocks, supports_dht, supports_extension, supports_fast_extension,
+    encode_handshake, supports_dht, supports_extension, supports_fast_extension,
     Handshake, Message, PeerReader, BLOCK_SIZE,
 };
 use crate::mse::EncryptedStream;
@@ -46,6 +46,7 @@ use crate::scheduler::{PeerSample, PeerScheduler, PeerSchedulerConfig, ScheduleA
 use crate::tracker::{
     announce, announce_via_ipv6, has_global_ipv6_route, AnnounceRequest, AnnounceResponse,
 };
+use crate::weft::{self, WeftLeases};
 
 /// 统一 peer 流：明文 TCP 或 MSE 加密流。
 /// EncryptedStream 已实现 AsyncRead + AsyncWrite，可直接传递给 PeerReader。
@@ -150,18 +151,8 @@ const PIPELINE_MIN: usize = 16;
 const PIPELINE_INITIAL: usize = 256;
 /// 流水线最大深度（§7.8）。
 const PIPELINE_MAX: usize = 256;
-/// 整片写缓冲的全局上限：所有 peer 的未完成片合计不超过这个量。
-///
-/// 片在内存里攒满 256KiB 才落盘一次（写入次数从 16 次降到 1 次），代价是
-/// 内存占用；超过上限的块回退成逐块直写，保证不会把内存吃穿（安卓尤其要控）。
-const MAX_BUFFERED_BYTES: u64 = 96 * 1024 * 1024;
-
-/// 单 peer 片队列容量下限：多片并行才能填满带宽延迟积
-/// （单片 256KiB 在途 → 200ms RTT 下吞吐被限死在 ~1.3MB/s）。
-/// 实际容量按「打满流水线窗口所需片数」动态计算，此为下限。
-const MAX_QUEUED_PIECES: usize = 4;
-/// 片队列容量硬上限：防止极小片（16KiB）导致占片数爆炸。
-const MAX_QUEUED_PIECES_HARD: usize = 64;
+/// Weft W1：租约回收定时器间隔（租期本身 0.6–4s，200ms 粒度足够）。
+const WEFT_LEASE_TICK: Duration = Duration::from_millis(200);
 /// 连接阶段短超时（§7.8：30s → 10s：冷启动时 tracker 返回的 peer 大量为死地址，
 /// 缩短等待让连接槽快速周转，减少"占着槽等超时"的冷启动拖尾）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -962,10 +953,7 @@ struct PeerCell {
     disp_prev_down: AtomicU64,
     disp_prev_up: AtomicU64,
     disp_prev_ms: AtomicU64,
-    /// 本 peer 占用的片队列（头 = 正在请求的片）。
-    /// 单片上限 = 片大小（常见 256KiB），高延迟链路上远小于带宽延迟积，
-    /// 吞吐被钉死（实测 ~1MB/s）；多片并行才能填满流水线。
-    queued: Mutex<Vec<u32>>,
+    /// 每个 peer 的在途/已完成工作由 Weft 块租约表统一跟踪，不再使用 per-cell 队列。
     /// 自适应流水线深度。
     pipeline: Mutex<usize>,
     /// 最近一次收到 block 的时间（用于 RTT 估算）。
@@ -999,26 +987,38 @@ struct PeerCtx {
     cell: Arc<PeerCell>,
     /// 在途请求集合：(片号, 块偏移)。
     in_flight: HashSet<(u32, u32)>,
-    /// 已收到块（**只记键**：数据收到即落盘，见 `stage_block`）。
-    ///
-    /// 旧实现这里存的是整块数据，等于把「片长 × 连接数」常驻内存
-    /// （8MiB 片 × 50 连接 ≈ 400MiB）。
-    blocks: HashSet<(u32, u32)>,
     /// 跨界片的块数据：分段落在未选文件里的片没有句柄可写，只能攒在内存。
-    /// 全选文件的任务恒为空。
+    /// Weft W1 下这类片按整片独占租约处理，其余普通片直接逐块写盘，不再
+    /// 在每连接缓冲（内存只剩租约表与在途键集合）。
     block_buf: HashMap<(u32, u32), Vec<u8>>,
     /// 走内存路径的片号（见 `block_buf`）。
     buffered: HashSet<u32>,
-    /// 片 → 应收块数（入队时按片长登记）。
-    block_need: HashMap<u32, u32>,
-    /// 片 → 已收块数（首次收到的块计数；重发块去重不计）。
-    block_have: HashMap<u32, u32>,
     /// 连续无进展计数（用于检测卡死的 peer）。
     stale_count: u32,
     /// 进入「被对端 choke」状态的时间；Some 表示正在宽限期内保留已收块。
     choked_since: Option<Instant>,
-    /// 全引擎共用的"已缓冲字节"计数器（整片写缓冲的配额，见 MAX_BUFFERED_BYTES）
+    /// 全引擎共用的"已缓冲字节"计数器（跨界片缓冲的配额）。
     buffered_gauge: Arc<AtomicU64>,
+}
+
+impl PeerCtx {
+    /// 丢弃某片的会话内缓冲并归还配额（片完成/校验失败/独占租约回收时）。
+    fn drop_piece_buffers(&mut self, index: u32, gauge: &AtomicU64) {
+        if !self.buffered.contains(&index) && !self.block_buf.keys().any(|(pi, _)| *pi == index) {
+            return;
+        }
+        let freed: u64 = self
+            .block_buf
+            .iter()
+            .filter(|((pi, _), _)| *pi == index)
+            .map(|(_, b)| b.len() as u64)
+            .sum();
+        if freed > 0 {
+            gauge.fetch_sub(freed.min(gauge.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+        self.block_buf.retain(|&(pi, _), _| pi != index);
+        self.buffered.remove(&index);
+    }
 }
 
 impl Drop for PeerCtx {
@@ -1273,8 +1273,8 @@ pub struct TorrentEngine {
     verifying: AtomicBool,
     /// 磁力模式的元数据分片累积器。
     metadata: Mutex<MetadataAccum>,
-    /// 已分配未完成片。
-    assigned: Mutex<HashSet<u32>>,
+    /// Weft W1 块级租约表（替代旧的整片独占 `assigned` 集合）。
+    weft: Mutex<WeftLeases>,
     /// 待连接 peer 地址及其来源。
     pending: Mutex<HashMap<SocketAddr, PeerSource>>,
     peers: RwLock<HashMap<SocketAddr, Arc<PeerCell>>>,
@@ -1525,7 +1525,7 @@ impl TorrentEngine {
             verify_existing: AtomicBool::new(verify_existing),
             verifying: AtomicBool::new(verify_existing),
             metadata: Mutex::new(MetadataAccum::default()),
-            assigned: Mutex::new(HashSet::new()),
+            weft: Mutex::new(WeftLeases::new()),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -1576,6 +1576,7 @@ impl TorrentEngine {
         });
         engine.refresh_done_bytes();
         engine.apply_selection();
+        engine.reset_weft_from_store();
         Ok(engine)
     }
 
@@ -1609,7 +1610,7 @@ impl TorrentEngine {
             verify_existing: AtomicBool::new(false),
             verifying: AtomicBool::new(false),
             metadata: Mutex::new(MetadataAccum::default()),
-            assigned: Mutex::new(HashSet::new()),
+            weft: Mutex::new(WeftLeases::new()),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -1769,6 +1770,7 @@ impl TorrentEngine {
         }
         *self.verified_bitfield.lock().unwrap() = verified_bitfield;
         *self.store.lock().unwrap() = Some(store);
+        self.reset_weft_from_store();
         self.total_bytes.store(total_bytes, Ordering::Relaxed);
         // 磁力保存为种子（bt-save-metadata）：元数据到手即写
         // `<下载目录>/<infohash>.torrent`（aria2 语义），方便后续
@@ -1908,14 +1910,36 @@ impl TorrentEngine {
         }
     }
 
-    /// 是否还有「需要但没被任何连接领走」的片。
+    /// 用当前 PieceStore 的分片信息重建 Weft W1 租约表。
+    ///
+    /// 元数据就绪（磁力安装）与续传恢复后调用；表为空时 `assign_blocks`
+    /// 不会分配任何块，因此必须在开始下载前完成。
+    fn reset_weft_from_store(&self) {
+        let specs: Vec<(u32, bool, bool)> = {
+            let guard = self.store.lock().unwrap();
+            let Some(store) = guard.as_ref() else {
+                return;
+            };
+            (0..store.piece_count())
+                .map(|i| {
+                    let plen = store.piece_len(i) as u32;
+                    let blocks = plen.div_ceil(BLOCK_SIZE);
+                    (
+                        blocks,
+                        store.piece_needs_buffer(i),
+                        store.have_piece(i),
+                    )
+                })
+                .collect()
+        };
+        *self.weft.lock().unwrap() = WeftLeases::from_specs(specs);
+    }
+
+    /// 是否还有「需要但没被任何连接领走」的块所属的片。
     ///
     /// 用于判断是否已进入收尾阶段（见 [`CHOKE_GRACE_TAIL`]）：返回 false
-    /// 表示还缺的片全都已在某个 peer 手上，此刻唯一能推进的方式就是把
-    /// 被 choke 连接占着的片收回来重新分配。
-    ///
-    /// 两把锁**分开**取（先算出缺哪些片，再单独查 assigned），不得嵌套：
-    /// `assign_piece` 里 `wanted` 与 `assigned` 也是分开取的，嵌套即锁环。
+    /// 表示还缺的片全部块都已被某些 peer 租走（或在途），此刻唯一能推进的
+    /// 方式就是把被 choke 连接占着的租约收回来重新分配。
     fn has_unassigned_wanted(&self) -> bool {
         let (count, have) = {
             let guard = self.store.lock().unwrap();
@@ -1925,14 +1949,12 @@ impl TorrentEngine {
             (store.piece_count(), store.map().clone())
         };
         let wanted = self.wanted.lock().unwrap().clone();
-        let missing: Vec<u32> = (0..count)
-            .filter(|&i| !have.is_set(i) && wanted.as_ref().is_none_or(|m| m.is_set(i)))
-            .collect();
-        if missing.is_empty() {
-            return false;
-        }
-        let assigned = self.assigned.lock().unwrap();
-        missing.iter().any(|i| !assigned.contains(i))
+        let weft = self.weft.lock().unwrap();
+        (0..count).any(|i| {
+            !have.is_set(i)
+                && wanted.as_ref().is_none_or(|m| m.is_set(i))
+                && weft.has_unleased_blocks(i)
+        })
     }
 
     /// 所需片是否全部完成（文件选择下的完成判定）。
@@ -3366,7 +3388,6 @@ impl TorrentEngine {
             disp_prev_down: AtomicU64::new(0),
             disp_prev_up: AtomicU64::new(0),
             disp_prev_ms: AtomicU64::new(0),
-            queued: Mutex::new(Vec::new()),
             // `pipeline = 0` 才表示自适应：不能从 16 个块开始，否则高 RTT
             // 链路在窗口反馈到来前就被 256KiB 的初始在途量卡住。显式配置
             // 则保持用户指定的固定窗口，并钳制到协议安全范围内。
@@ -5145,6 +5166,9 @@ impl TorrentEngine {
         // ut_holepunch 中介转发等跨会话扩展消息：1s 出队，避免依赖 10s 的 choke 轮
         let mut ext_timer = tokio::time::interval(Duration::from_secs(1));
         ext_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Weft W1 块租约回收：租期 0.6–4s，200ms 检查足够细且几乎无开销。
+        let mut weft_timer = tokio::time::interval(WEFT_LEASE_TICK);
+        weft_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let piece_count = self.store.lock().unwrap().as_ref().unwrap().piece_count();
         let mut pex_exchange = xfer_discovery::pex::PexExchange::new();
 
@@ -5181,6 +5205,57 @@ impl TorrentEngine {
                     st.last_keepalive = Instant::now();
                     // 注意：不计入 keepalive_count，避免洪泛误判
                 }
+                // Weft W1：回收停滞 peer 的块租约并立即让其他 peer 接手。
+                _ = weft_timer.tick() => {
+                    let now = Instant::now();
+                    let last_block_at = *ctx.cell.last_block_at.lock().unwrap();
+                    let outcome = self
+                        .weft
+                        .lock()
+                        .unwrap()
+                        .expire_peer(ctx.cell.addr, now, last_block_at);
+                    if !outcome.revoked.is_empty() || !outcome.reset_exclusive.is_empty() {
+                        let mut cancel_batch: Vec<u8> = Vec::new();
+                        for (piece, block) in &outcome.revoked {
+                            let begin = *block * BLOCK_SIZE;
+                            if ctx.in_flight.remove(&(*piece, begin)) {
+                                let len = {
+                                    let guard = self.store.lock().unwrap();
+                                    guard
+                                        .as_ref()
+                                        .and_then(|store| {
+                                            expected_block_len(
+                                                store.piece_len(*piece) as u32,
+                                                begin,
+                                            )
+                                        })
+                                        .unwrap_or(BLOCK_SIZE)
+                                };
+                                cancel_batch.extend_from_slice(
+                                    &Message::Cancel {
+                                        index: *piece,
+                                        begin,
+                                        length: len,
+                                    }
+                                    .encode(),
+                                );
+                            }
+                        }
+                        ctx.cell
+                            .in_flight
+                            .store(ctx.in_flight.len(), Ordering::Relaxed);
+                        for piece in &outcome.reset_exclusive {
+                            ctx.drop_piece_buffers(*piece, &self.buffered_bytes);
+                        }
+                        if !cancel_batch.is_empty() {
+                            // 对端可能已断开/停止读；取消失败不终止会话（租约已回收）。
+                            let _ = stream.write_all(&cancel_batch).await;
+                        }
+                        if !ctx.cell.state.lock().unwrap().choked {
+                            self.fill_pipeline(stream, ctx).await?;
+                        }
+                    }
+                }
                 // 片完成后 `broadcast_have` 立即唤醒：Have 立刻发出去，
                 // 对端才能马上 interested/请求，互惠上传不至于延迟 10 秒。
                 _ = ctx.cell.out_kick.notified() => {
@@ -5212,18 +5287,16 @@ impl TorrentEngine {
                         if since.elapsed() > grace {
                             self.release_all_pieces(&ctx.cell);
                             ctx.in_flight.clear();
-                            ctx.blocks.clear();
-                            {
-                                let freed: u64 =
-                                    ctx.block_buf.values().map(|b| b.len() as u64).sum();
-                                if freed > 0 {
-                                    ctx.buffered_gauge.fetch_sub(freed, Ordering::Relaxed);
-                                }
-                                ctx.block_buf.clear();
+                            ctx.cell
+                                .in_flight
+                                .store(ctx.in_flight.len(), Ordering::Relaxed);
+                            let freed: u64 =
+                                ctx.block_buf.values().map(|b| b.len() as u64).sum();
+                            if freed > 0 {
+                                ctx.buffered_gauge.fetch_sub(freed, Ordering::Relaxed);
                             }
+                            ctx.block_buf.clear();
                             ctx.buffered.clear();
-                            ctx.block_need.clear();
-                            ctx.block_have.clear();
                             ctx.choked_since = None;
                         }
                     }
@@ -5354,6 +5427,14 @@ impl TorrentEngine {
                                     .in_flight
                                     .store(ctx.in_flight.len(), Ordering::Relaxed);
                                 ctx.stale_count = ctx.stale_count.saturating_add(1);
+                                // 被拒的块退回租约池，别让本连接占着块反复被拒；
+                                // 其他 peer 可立即接手，或本连接下一轮重新租。
+                                let block = begin / BLOCK_SIZE;
+                                self.weft.lock().unwrap().release_block(
+                                    ctx.cell.addr,
+                                    index,
+                                    block,
+                                );
                             }
                             tracing::debug!(
                                 peer = %ctx.cell.addr,
@@ -5373,41 +5454,15 @@ impl TorrentEngine {
                             );
                         }
                         Message::SuggestPiece(index) => {
-                            // Fast Extension: 对端建议我们下载该片
+                            // Fast Extension: 对端建议我们下载该片。
+                            // Weft W1 由块租约表统一做 rarest-first/播放头/完成度选片，
+                            // 不再把 SuggestPiece 硬塞进 per-peer 独占队列（旧队列已移除）；
+                            // 仅记录诊断信息，避免干扰块级公平分配。
                             tracing::debug!(
                                 peer = %ctx.cell.addr,
                                 piece = index,
-                                "收到 SuggestPiece"
+                                "收到 SuggestPiece（Weft W1 忽略，由租约调度器选片）"
                             );
-                            // 如果该片未分配且我们缺失，加入该 peer 的片队列
-                            if !self.is_done() {
-                                let (missing, plen, count) = {
-                                    let guard = self.store.lock().unwrap();
-                                    let store = guard.as_ref().unwrap();
-                                    (
-                                        !store.have_piece(index),
-                                        store.piece_len(index) as u32,
-                                        store.piece_count(),
-                                    )
-                                };
-                                if missing && index < count && plen > 0 {
-                                    let room = {
-                                        let q = ctx.cell.queued.lock().unwrap();
-                                        q.len() < MAX_QUEUED_PIECES && !q.contains(&index)
-                                    };
-                                    if room {
-                                        let mut assigned = self.assigned.lock().unwrap();
-                                        if !assigned.contains(&index) {
-                                            assigned.insert(index);
-                                            drop(assigned);
-                                            ctx.block_need
-                                                .entry(index)
-                                                .or_insert(plen.div_ceil(BLOCK_SIZE));
-                                            ctx.cell.queued.lock().unwrap().push(index);
-                                        }
-                                    }
-                                }
-                            }
                         }
                         // ---- DHT (BEP 5) ----
                         Message::Port(port) => {
@@ -5506,26 +5561,23 @@ impl TorrentEngine {
                             // 非 Fast Extension 且被 choke：忽略请求
                         }
                         Message::Piece { index, begin, block } => {
-                            // 片完成会释放一整片的槽位，必须立即补请求；
-                            // 只收到普通块则按水位批量补（见 refill_due）。
-                            let mut force_refill = false;
-                            if !ctx.cell.queued.lock().unwrap().contains(&index) {
-                                continue; // 非本连接下载中的片，丢弃
-                            }
-                            // 只接受本连接确实发过请求的 (index, begin)：
-                            // 未请求块不能计入进度，否则恶意/错乱对端塞入的
-                            // 假块会提前触发整片校验、丢弃正常数据后反复重下。
+                            // 只接受本连接确实发过请求的 (index, begin)：未请求块不能
+                            // 计入进度，否则恶意/错乱对端塞入的假块会提前触发校验。
                             if !ctx.in_flight.contains(&(index, begin)) {
                                 continue;
                             }
                             let expected_len = {
                                 let guard = self.store.lock().unwrap();
-                                guard
-                                    .as_ref()
-                                    .and_then(|store| expected_block_len(store.piece_len(index) as u32, begin))
+                                guard.as_ref().and_then(|store| {
+                                    expected_block_len(store.piece_len(index) as u32, begin)
+                                })
                             };
                             let Some(expected_len) = expected_len else {
                                 tracing::warn!(peer = %ctx.cell.addr, piece = index, begin, "收到越界块响应，忽略");
+                                ctx.in_flight.remove(&(index, begin));
+                                ctx.cell
+                                    .in_flight
+                                    .store(ctx.in_flight.len(), Ordering::Relaxed);
                                 continue;
                             };
                             if block.len() != expected_len as usize {
@@ -5540,8 +5592,6 @@ impl TorrentEngine {
                                 return Err("响应块长度与请求不符".into());
                             }
                             // 限速检查（读动态限额，运行时可通过 set_rate_limits 调整）。
-                            // 循环直到消费成功：旧实现单次等待封顶 500ms 且不扣令牌，
-                            // 低于「块大小/500ms」的限速值形同虚设。
                             if self.dl_limit.load(Ordering::Relaxed) > 0 {
                                 let block_len = block.len() as u64;
                                 loop {
@@ -5562,38 +5612,68 @@ impl TorrentEngine {
                                 }
                             }
                             let blen = block.len() as u64;
-                            // 完成计数：仅首次收到的块计数（请求超时重发的重复块
-                            // 不再计数，否则计数越过应收数、片永不"完成"）。
-                            // 数据本身**收到即落盘**（见 `stage_block`）—— 这里只记
-                            // 「哪些块到了」，不再把整片攒在这条连接的会话里。
+                            // 请求已应答：先移出在途表（后续无论接受与否都释放槽位）
                             ctx.in_flight.remove(&(index, begin));
                             ctx.cell
                                 .in_flight
                                 .store(ctx.in_flight.len(), Ordering::Relaxed);
-                            if !ctx.blocks.contains(&(index, begin))
-                                && self.stage_block(ctx, index, begin, &block)
-                            {
-                                ctx.blocks.insert((index, begin));
-                                *ctx.block_have.entry(index).or_insert(0) += 1;
+
+                            // Weft W1：块必须仍属于本 peer 的有效租约（未过期、未被
+                            // 重置、不是重复块）。过期租约的迟到块直接忽略。
+                            let block_idx = begin / BLOCK_SIZE;
+                            let owner_ok = self
+                                .weft
+                                .lock()
+                                .unwrap()
+                                .is_leased_to(ctx.cell.addr, index, block_idx);
+                            if !owner_ok {
+                                tracing::debug!(
+                                    peer = %ctx.cell.addr,
+                                    piece = index,
+                                    begin,
+                                    "迟到/已撤销/重复块，忽略"
+                                );
+                                // 释放了一个流水线槽位：若已降到水位以下且仍 unchoked，
+                                // 立即补请求（否则要等 10s 兜底 tick 才重新灌满）。
+                                let pipeline = *ctx.cell.pipeline.lock().unwrap();
+                                if refill_due(ctx.in_flight.len(), pipeline)
+                                    && !ctx.cell.state.lock().unwrap().choked
+                                {
+                                    self.fill_pipeline(stream, ctx).await?;
+                                }
+                                continue;
+                            }
+                            // 数据本身收到即写盘（普通片逐块写，跨界片走 ctx 缓冲）；
+                            // 写盘失败不标记已交付，租约块留给下一轮 fill 重下。
+                            if !self.stage_block(ctx, index, begin, &block) {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let outcome = self
+                                .weft
+                                .lock()
+                                .unwrap()
+                                .on_block_delivered(ctx.cell.addr, index, block_idx, now);
+                            if !outcome.accepted {
+                                continue;
                             }
                             // 累计该 peer 下载量：速度采样（sample_peer_speeds）、
-                            // 慢节点淘汰/智能调度都依赖它。缺了它所有 peer 的
-                            // recent_speed 恒为 0 → 调度把正常下载的 seed 当死
-                            // 节点批量断开换血 → 0 字节 + 连接数被砍到 1。
+                            // 慢节点淘汰/智能调度都依赖它。
                             ctx.cell.downloaded.fetch_add(blen, Ordering::Relaxed);
-                            // 引擎级接收字节（任务级瞬时速度采样源，见字段注释）
                             self.received_bytes.fetch_add(blen, Ordering::Relaxed);
-                            *ctx.cell.last_block_at.lock().unwrap() = Instant::now();
+                            *ctx.cell.last_block_at.lock().unwrap() = now;
                             ctx.stale_count = 0;
                             {
                                 let mut st = ctx.cell.state.lock().unwrap();
-                                st.last_data_transfer = Instant::now();
+                                st.last_data_transfer = now;
                             }
 
                             // 自适应流水线深度调整
                             self.adjust_pipeline(ctx);
 
-                            if self.piece_complete(ctx, index) {
+                            let mut force_refill = false;
+                            if outcome.piece_complete {
+                                // 只有把片从 Open 切到 Verifying 的唯一调用者负责校验。
                                 let expected = self
                                     .meta
                                     .read()
@@ -5602,11 +5682,8 @@ impl TorrentEngine {
                                     .expect("元数据未就绪")
                                     .info
                                     .pieces[index as usize];
-                                // 整片数据：跨界片从会话缓存拼（其字节写不进
-                                // 未选文件的句柄），其余片从磁盘回读 —— 刚写的
-                                // 块还在页缓存里，回读只是一次片长拷贝。
-                                // SHA-1 放 blocking 线程池：256KiB 一片、13MB/s 时
-                                // 每秒约 50 次，留在 runtime 线程上会直接抢走 worker。
+                                // 整片数据：跨界片从 ctx 缓冲拼，其余片从磁盘回读
+                                // （刚写的块还在页缓存）。SHA-1 放 blocking 线程池。
                                 let accepted = match self.piece_bytes(ctx, index) {
                                     Some((data, on_disk)) => {
                                         match tokio::task::spawn_blocking(move || {
@@ -5637,37 +5714,34 @@ impl TorrentEngine {
                                     }
                                     None => false,
                                 };
-                                if accepted {
+                                let already_have = {
+                                    let guard = self.store.lock().unwrap();
+                                    guard
+                                        .as_ref()
+                                        .is_some_and(|store| store.have_piece(index))
+                                };
+                                if accepted || already_have {
+                                    self.weft.lock().unwrap().finish_piece_ok(index);
                                     // 广播 Have 给所有 peer（BEP 3）
                                     self.broadcast_have(index);
+                                } else {
+                                    tracing::warn!(
+                                        piece = index,
+                                        "片校验未通过，整片重置并重新租出"
+                                    );
+                                    self.weft.lock().unwrap().reset_piece(index);
                                 }
-                                // 仅释放该片的槽位与缓存；其余在途片继续下载
-                                self.release_piece(&ctx.cell, index);
-                                ctx.blocks.retain(|&(pi, _)| pi != index);
-                                {
-                                    // 归还该片占用的缓冲配额（写盘/丢弃前统计）
-                                    let freed: u64 = ctx
-                                        .block_buf
-                                        .iter()
-                                        .filter(|((pi, _), _)| *pi == index)
-                                        .map(|(_, b)| b.len() as u64)
-                                        .sum();
-                                    if freed > 0 {
-                                        ctx.buffered_gauge.fetch_sub(freed, Ordering::Relaxed);
-                                    }
-                                    ctx.block_buf.retain(|&(pi, _), _| pi != index);
-                                }
-                                ctx.buffered.remove(&index);
+                                // 仅清理本连接上该片的在途与缓冲；其他连接的在途由
+                                // 租约所有权检查自然失效（迟到块会被忽略）。
                                 ctx.in_flight.retain(|&(pi, _)| pi != index);
-                                ctx.block_need.remove(&index);
-                                ctx.block_have.remove(&index);
-                                // 整片槽位空出来了，不等水位立即领新片
+                                ctx.cell
+                                    .in_flight
+                                    .store(ctx.in_flight.len(), Ordering::Relaxed);
+                                ctx.drop_piece_buffers(index, &self.buffered_bytes);
+                                // 整片槽位空出来了，不等水位立即领新块
                                 force_refill = true;
                             }
-                            // 水位批量补请求：普通收块只在窗口降到一半时
-                            // 一次性补满，不再每块重建快照 + 发一条小包。
-                            // unchoke / Have / 10s 兜底等事件仍直接调用
-                            // fill_pipeline，不受水位限制。
+                            // 水位批量补请求：普通收块只在窗口降到一半时一次性补满。
                             let pipeline = *ctx.cell.pipeline.lock().unwrap();
                             if force_refill || refill_due(ctx.in_flight.len(), pipeline) {
                                 self.fill_pipeline(stream, ctx).await?;
@@ -6864,13 +6938,12 @@ impl TorrentEngine {
         Ok(())
     }
 
-    /// 指定片是否已收齐全部块：应收/已收计数比较，O(1) 无锁。
-    /// （旧实现每收一块都锁 store + 分配 request_blocks 全量扫描。）
-    fn piece_complete(&self, ctx: &PeerCtx, index: u32) -> bool {
-        match (ctx.block_need.get(&index), ctx.block_have.get(&index)) {
-            (Some(&need), Some(&have)) => need > 0 && have >= need,
-            _ => false,
-        }
+    /// 释放该 peer 的全部块租约（断开 / 长期被 choke / 淘汰）。
+    ///
+    /// 非独占片的已交付块保留（其他 peer 可继续补齐）；未交付块回到未分配池。
+    /// 返回因独占片重置而需要调用方清理 ctx 缓冲的片号。
+    fn release_all_pieces(&self, cell: &Arc<PeerCell>) -> Vec<u32> {
+        self.weft.lock().unwrap().release_peer(cell.addr).reset_exclusive
     }
 
     /// 我们缺片且对端有 → 发送 interested（幂等）。
@@ -6908,24 +6981,6 @@ impl TorrentEngine {
         Ok(())
     }
 
-    /// 释放该 peer 占用的**全部**片（断开 / 被 choke 时）。
-    fn release_all_pieces(&self, cell: &Arc<PeerCell>) {
-        // 两把锁分开取：先取出再释放，避免锁环
-        let taken = std::mem::take(&mut *cell.queued.lock().unwrap());
-        if !taken.is_empty() {
-            let mut g = self.assigned.lock().unwrap();
-            for p in taken {
-                g.remove(&p);
-            }
-        }
-    }
-
-    /// 释放该 peer 队列中指定的一片（片完成或校验失败时）。
-    fn release_piece(&self, cell: &Arc<PeerCell>, piece: u32) {
-        cell.queued.lock().unwrap().retain(|&p| p != piece);
-        self.assigned.lock().unwrap().remove(&piece);
-    }
-
     /// 收块：能落盘就落盘（页缓存写），只有跨界片才留在会话内存里。
     ///
     /// 返回是否已成功保存（false = 写盘失败，调用方不标记该块，交给补请求重下）。
@@ -6939,22 +6994,13 @@ impl TorrentEngine {
         let Some(store) = guard.as_mut() else {
             return false;
         };
-        // 整片写缓冲：片在内存里攒满后一次落盘（一次 seek+write 代替 16 次），
-        // 校验也直接读这份缓冲、不必回读磁盘。
-        // - 跨界片（分段落在未选文件里）没有句柄可写，**必须**走缓冲；
-        // - 其余片在全局配额（MAX_BUFFERED_BYTES）内也走缓冲；
-        // - 配额用尽时回退逐块直写，保证内存不被吃穿；
-        // - 播放头激活时**不走缓冲**：块直接写进目标文件，媒体引擎
-        //   才能边下边读（整片写回缓存或连接级块缓冲对它是不可见的）。
-        let streaming = self.playhead.load(Ordering::Relaxed) != u64::MAX;
+        // Weft W1：普通片直接逐块写盘（一页 16 KiB），这样同一片的不同块
+        // 可以由不同 peer 交付、由最后到块的任一 peer 从磁盘回读整片校验。
+        // 只有「跨选/未选文件边界」的片（piece_needs_buffer）没有完整文件
+        // 句柄，才必须攒在**该独占租约持有者**的 ctx 缓冲里（整片独占租约
+        // 保证只有这一个 peer 往缓冲写，校验时也由它拼整片）。
         let must_buffer = ctx.buffered.contains(&index) || store.piece_needs_buffer(index);
-        let within_quota = !streaming
-            && self
-                .buffered_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(block.len() as u64)
-                <= MAX_BUFFERED_BYTES;
-        if must_buffer || within_quota {
+        if must_buffer {
             ctx.buffered.insert(index);
             if ctx
                 .block_buf
@@ -7154,6 +7200,9 @@ impl TorrentEngine {
             store.set_bitfield(&check.bitfield);
         }
         *self.verified_bitfield.lock().unwrap() = check.bitfield;
+        // 已有数据校验把片位图写进 store，租约表也要同步 Done 状态，
+        // 否则这些片的块会被当成可租（虽然 store_have 过滤，但保持表一致）。
+        self.reset_weft_from_store();
         self.refresh_done_bytes();
         self.save_resume(true);
         self.verifying.store(false, Ordering::SeqCst);
@@ -7219,14 +7268,66 @@ impl TorrentEngine {
         }
     }
 
-    /// 请求流水线填充：为该 peer 的片队列按序补发请求（保持 pipeline 在途）。
+    /// 清理已经不属于本 peer 有效租约的在途请求键。
     ///
-    /// 多片模型：每 peer 的片队列容量按「打满流水线窗口所需片数」
-    /// 动态计算（下限 `MAX_QUEUED_PIECES`，硬上限 `MAX_QUEUED_PIECES_HARD`），
-    /// 在途窗口上限为自适应 pipeline 深度（§7.8：16→256）。
-    /// 单片模型下每连接在途至多一片（256KiB），吞吐被
-    /// 带宽时延积限死（200ms RTT ≈ 1.3MB/s）；多片并行后
-    /// 在途字节 = pipeline × 16KiB，可达 4MB/连接。
+    /// 典型来源：租约超时被回收、片校验失败整片重置、块被别的 peer 先交付。
+    /// 这些请求的迟到 `piece` 会被忽略；及时清掉键可以腾出流水线槽位。
+    fn prune_stale_in_flight(&self, ctx: &mut PeerCtx) {
+        let peer = ctx.cell.addr;
+        let stale: Vec<(u32, u32)> = {
+            let weft = self.weft.lock().unwrap();
+            ctx.in_flight
+                .iter()
+                .filter(|&&(piece, begin)| {
+                    let block = begin / BLOCK_SIZE;
+                    !weft.is_leased_to(peer, piece, block)
+                })
+                .copied()
+                .collect()
+        };
+        if !stale.is_empty() {
+            for key in stale {
+                ctx.in_flight.remove(&key);
+            }
+            ctx.cell
+                .in_flight
+                .store(ctx.in_flight.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// 取该 peer 下一个「已租但尚未请求」的块：`(片号, 块起始字节偏移)`。
+    fn next_leased_request(
+        &self,
+        peer: SocketAddr,
+        in_flight: &HashSet<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let weft = self.weft.lock().unwrap();
+        let (piece, block) = weft.next_unrequested_block(peer, in_flight)?;
+        drop(weft);
+        Some((piece, block * BLOCK_SIZE))
+    }
+
+    /// 估算 peer 的有效速率（bytes/s），用于租期计算；无样本时返回 0 让
+    /// [`weft::lease_timeout`] 使用保底速率。
+    fn peer_effective_rate_bps(cell: &Arc<PeerCell>) -> u64 {
+        let st = cell.state.lock().unwrap();
+        if st.recent_speed > 0 {
+            return st.recent_speed;
+        }
+        let elapsed = st.connected_at.elapsed().as_secs_f64().max(1.0);
+        let downloaded = cell.downloaded.load(Ordering::Relaxed);
+        if downloaded > 0 {
+            (downloaded as f64 / elapsed) as u64
+        } else {
+            0
+        }
+    }
+
+    /// 请求流水线填充：为该 peer 当前租约按序补发块请求（保持 pipeline 在途）。
+    ///
+    /// Weft W1：每个 peer 的在途块来自它在引擎租约表里的块租约；同一片可以
+    /// 同时有多个 peer 的不同块租约。请求仍是标准 BEP 3 `request`，旧 peer
+    /// 完全无感。批量编码一次 `write_all`，避免逐条小包。
     async fn fill_pipeline(
         self: &Arc<Self>,
         stream: &mut PeerStream,
@@ -7242,77 +7343,50 @@ impl TorrentEngine {
         if ctx.in_flight.len() >= pipeline {
             return Ok(());
         }
-        // 队列快照 + 块序列一次取齐：旧实现每发一个请求就克隆一次
-        // queued 并重新持 store 锁扫一遍，窗口打满时代价随
-        // pipeline² 增长；块序列按片预计算后扫描零分配。
-        // 片长元数据就绪后不变，快照安全。
-        let mut queued: Vec<u32> = ctx.cell.queued.lock().unwrap().clone();
-        let mut pieces: Vec<(u32, Vec<(u32, u32)>)> = {
-            let guard = self.store.lock().unwrap();
-            let store = guard.as_ref().unwrap();
-            queued
-                .iter()
-                .map(|&p| (p, request_blocks(store.piece_len(p) as u32, BLOCK_SIZE)))
-                .collect()
-        };
-        // 登记应收块数（完成判定用；幂等——重复进入不覆盖）
-        for (p, blocks) in &pieces {
-            ctx.block_need.entry(*p).or_insert(blocks.len() as u32);
-        }
-        // 把同一轮 request 合并为一次写入。逐条 `write_all` 会产生几十到
-        // 数百次小写；TCP 的 Nagle/延迟确认以及中间代理会把这些小包拆成多轮
-        // 传输，首个窗口实际上填不满，吞吐退化为“每轮只走几个块”。
-        //
-        // 批量编码还能避免每条 Request 单独分配一个临时 Vec。in_flight 在写前
-        // 先登记；写失败时会话随即退出，unregister_peer 会统一释放对应片，
-        // 因此不会留下不可恢复的请求状态。
+        // 先清掉已失效的在途键（租约回收/片重置/重复交付），避免占着窗口空转。
+        self.prune_stale_in_flight(ctx);
+
         let mut request_batch =
             Vec::with_capacity((pipeline - ctx.in_flight.len()) * REQUEST_WIRE_LEN);
         let mut sent = false;
+        // 一轮 fill 最多需要 pipeline / 租约块数 次租约；加上余量防死循环。
+        let max_acquire =
+            pipeline.div_ceil(weft::DEFAULT_LEASE_BLOCKS as usize).max(4) + 8;
+        let mut acquire_rounds = 0usize;
+
         loop {
             if ctx.in_flight.len() >= pipeline {
                 break;
             }
-            // 在队列中找下一个待发块（队首片优先，让先开始的片尽早完成）
-            let mut next: Option<(u32, u32, u32)> = None;
-            'outer: for &(piece, ref blocks) in &pieces {
-                for &(begin, len) in blocks {
-                    let key = (piece, begin);
-                    if !ctx.blocks.contains(&key) && !ctx.in_flight.contains(&key) {
-                        next = Some((piece, begin, len));
-                        break 'outer;
-                    }
-                }
-            }
-            let (piece, begin, len) = match next {
-                Some(t) => t,
+            let next = match self.next_leased_request(ctx.cell.addr, &ctx.in_flight) {
+                Some(v) => v,
                 None => {
-                    // 队列内所有块都已在途/已收：有空位则再领一片。
-                    // 容量按「打满窗口所需片数」动态计算，下限 4、硬上限 64。
-                    // 队首片尺寸（片小则队列需装更多片才能打满窗口）
-                    let blocks_per_piece = pieces
-                        .first()
-                        .map(|(_, blocks)| blocks.len().max(1))
-                        .unwrap_or(16);
-                    let cap = (pipeline.div_ceil(blocks_per_piece))
-                        .max(MAX_QUEUED_PIECES)
-                        .min(MAX_QUEUED_PIECES_HARD);
-                    if queued.len() >= cap {
+                    if acquire_rounds >= max_acquire {
                         break;
                     }
-                    let Some(p) = self.assign_piece(&ctx.cell) else {
+                    acquire_rounds += 1;
+                    let leased = self.assign_blocks(&ctx.cell);
+                    if leased.is_empty() {
                         break;
-                    };
-                    let blocks = {
-                        let guard = self.store.lock().unwrap();
-                        request_blocks(guard.as_ref().unwrap().piece_len(p) as u32, BLOCK_SIZE)
-                    };
-                    ctx.block_need.entry(p).or_insert(blocks.len() as u32);
-                    queued.push(p);
-                    pieces.push((p, blocks));
-                    ctx.cell.queued.lock().unwrap().push(p);
+                    }
                     continue;
                 }
+            };
+            let (piece, begin) = next;
+            let len = {
+                let guard = self.store.lock().unwrap();
+                let Some(store) = guard.as_ref() else {
+                    break;
+                };
+                expected_block_len(store.piece_len(piece) as u32, begin)
+            };
+            let Some(len) = len else {
+                // 防御：租约里的块越界（元数据不同步等）。退回该块租约避免空转。
+                self.weft
+                    .lock()
+                    .unwrap()
+                    .release_block(ctx.cell.addr, piece, begin / BLOCK_SIZE);
+                continue;
             };
             // Request: len=13, id=6, index/begin/length 三个 u32。
             request_batch.extend_from_slice(&13u32.to_be_bytes());
@@ -7324,6 +7398,9 @@ impl TorrentEngine {
             sent = true;
         }
         if sent {
+            ctx.cell
+                .in_flight
+                .store(ctx.in_flight.len(), Ordering::Relaxed);
             stream
                 .write_all(&request_batch)
                 .await
@@ -7333,16 +7410,21 @@ impl TorrentEngine {
         Ok(())
     }
 
-    /// rarest-first 选片：对端拥有、我方缺失、未被分配中，
-    /// 稀有度 = 当前连接 peers 中拥有该片的人数（越少越优先）。
+    /// Weft W1 选片 + 块租约：为 `cell` 租一批 16 KiB 块，返回 `(片号, 块起始偏移)`。
     ///
-    /// 快照式实现：各把锁单独短持取快照，无锁计算，最后在 `assigned`
-    /// 锁内原子注册选中的片。避免与持 PeerState 锁访问 store 的路径
-    /// 构成锁环，也避免长时间持有 store 锁阻塞其他 peer。
-    fn assign_piece(&self, cell: &Arc<PeerCell>) -> Option<u32> {
+    /// 选片排序：播放头窗口（`crate::playhead::tier_of`）优先；窗口外/无播放头
+    /// 时按 rarest-first；同稀有度下优先已收到更多块的片（closest-to-completion，
+    /// 尽快收完已有片，减少尾部）。选中片后向全局租约表申请空闲块：
+    /// - 普通片：默认 16 块/租约（256 KiB）；收尾（剩余所需片 ≤2）4 块；
+    /// - 跨选/未选文件边界片（`piece_needs_buffer`）：整片独占租约，沿用
+    ///   原有 ctx 内存缓冲校验路径；
+    /// - 所有 peer 的租约申请在租约表锁内原子分配，绝不会把同一块租给两人。
+    fn assign_blocks(&self, cell: &Arc<PeerCell>) -> Vec<(u32, u32)> {
         let (count, store_have, piece_len, total_len) = {
             let guard = self.store.lock().unwrap();
-            let store = guard.as_ref().unwrap();
+            let Some(store) = guard.as_ref() else {
+                return Vec::new();
+            };
             (
                 store.piece_count(),
                 store.map().clone(),
@@ -7350,6 +7432,10 @@ impl TorrentEngine {
                 store.total_length(),
             )
         };
+        if count == 0 {
+            return Vec::new();
+        }
+        let peer_addr = cell.addr;
         let peer_have = cell.state.lock().unwrap().have.clone();
         let peer_haves: Vec<PieceMap> = {
             let peers = self.peers.read().unwrap();
@@ -7359,46 +7445,103 @@ impl TorrentEngine {
                 .collect()
         };
 
-        // 稀有度一次算齐：旧实现对「每一片」遍历「每一个 peer」调
-        // `is_set`，复杂度 O(片数 × peer 数)（848 片 × 50 peer ≈ 4.2 万次
-        // 零散位查询/次选片）。改为按字节累加置位，复杂度 O(置位片数)，
-        // 下载初期的稀疏位图上快一个数量级。语义完全一致。
+        // 稀有度一次算齐（按字节累加置位，复杂度 O(置位片数)）。
         let mut rarity = vec![0u32; count as usize];
         for h in &peer_haves {
             h.accumulate_rarity(&mut rarity);
         }
 
-        // (片号, 稀有度)：稀有度 = 当前连接 peers 中拥有该片的人数（越少越优先）
-        let mut candidates: Vec<(u32, u32)> = Vec::new();
-        for idx in 0..count {
-            if !peer_have.is_set(idx) || store_have.is_set(idx) || !self.piece_wanted(idx) {
-                continue;
-            }
-            candidates.push((idx, rarity[idx as usize]));
+        // 在进入租约锁之前把 wanted / 播放头快照好，避免锁序交叉。
+        let verifying = self.verifying.load(Ordering::Relaxed);
+        if verifying {
+            return Vec::new();
         }
-        // 排片：**有播放头时窗口内的片优先**（且在窗口内按片号升序 —— 必须
-        // 形成连续前缀，稀有度排序会把窗口里的片打散），窗口外仍是 rarest-first。
-        // 档位与窗口见 `crate::playhead`（那里有单测钉住顺序）。
+        let wanted = self.wanted.lock().unwrap().clone();
         let playhead = match self.playhead.load(Ordering::Relaxed) {
             u64::MAX => None,
             offset => Some(offset),
         };
-        crate::playhead::order(&mut candidates, playhead, |idx| {
+        let (delivered_counts, done_flags) = {
+            let w = self.weft.lock().unwrap();
+            (
+                (0..count).map(|i| w.delivered_count(i)).collect::<Vec<u32>>(),
+                (0..count).map(|i| w.is_done(i)).collect::<Vec<bool>>(),
+            )
+        };
+
+        let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
+        for idx in 0..count {
+            if !peer_have.is_set(idx)
+                || store_have.is_set(idx)
+                || done_flags[idx as usize]
+                || !wanted.as_ref().is_none_or(|m| m.is_set(idx))
+            {
+                continue;
+            }
+            candidates.push((idx, rarity[idx as usize], delivered_counts[idx as usize]));
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // 排序键：与 `playhead::order` 一致，另在稀有度后加「已收块数降序」。
+        candidates.sort_unstable_by_key(|&(idx, rarity, delivered)| {
             let start = idx as u64 * piece_len;
-            (start, (start + piece_len).min(total_len))
+            let end = (start + piece_len).min(total_len);
+            match playhead {
+                None => (0u8, rarity, std::cmp::Reverse(delivered), idx),
+                Some(ph) => {
+                    let tier = crate::playhead::tier_of(start, end, ph);
+                    if tier == crate::playhead::Tier::Backfill {
+                        (tier as u8, rarity, std::cmp::Reverse(delivered), idx)
+                    } else {
+                        (tier as u8, idx, std::cmp::Reverse(delivered), rarity)
+                    }
+                }
+            }
         });
 
-        // 原子注册：在 assigned 锁内取第一个未被占用的片，
-        // 避免多个 peer 同时选中同一片造成重复下载
-        let mut assigned = self.assigned.lock().unwrap();
-        for (idx, _) in candidates {
-            if !assigned.contains(&idx) {
-                assigned.insert(idx);
-                return Some(idx);
+        let missing_wanted = (0..count)
+            .filter(|&i| {
+                !store_have.is_set(i)
+                    && !done_flags[i as usize]
+                    && wanted.as_ref().is_none_or(|m| m.is_set(i))
+            })
+            .count();
+        let tail = missing_wanted <= 2;
+        let rate_bps = Self::peer_effective_rate_bps(cell);
+        let now = Instant::now();
+
+        let mut w = self.weft.lock().unwrap();
+        for (idx, _, _) in candidates {
+            if !w.has_free_blocks(idx) {
+                continue;
+            }
+            let exclusive = w.is_exclusive(idx);
+            let want = if exclusive {
+                w.block_count(idx)
+            } else if tail {
+                weft::TAIL_LEASE_BLOCKS
+            } else {
+                weft::DEFAULT_LEASE_BLOCKS
+            };
+            if want == 0 {
+                continue;
+            }
+            // 预估租约字节：普通片按本次 want；独占片按整片块数（与 want 相同）。
+            let lease_bytes = want as u64 * BLOCK_SIZE as u64;
+            let timeout = weft::lease_timeout(lease_bytes, rate_bps);
+            let grant = w.lease_blocks(peer_addr, idx, want, now, timeout);
+            if !grant.is_empty() {
+                return grant
+                    .blocks
+                    .into_iter()
+                    .map(|b| (idx, b * BLOCK_SIZE))
+                    .collect();
             }
         }
-        None
+        Vec::new()
     }
+
 }
 
 /// 按位图统计已完成字节（可选按所需片掩码与文件选择收缩口径）。
@@ -8051,11 +8194,8 @@ impl PeerCtx {
             cell,
             buffered_gauge,
             in_flight: HashSet::new(),
-            blocks: HashSet::new(),
             block_buf: HashMap::new(),
             buffered: HashSet::new(),
-            block_need: HashMap::new(),
-            block_have: HashMap::new(),
             stale_count: 0,
             choked_since: None,
         }
@@ -8389,6 +8529,7 @@ fn is_loopback(addr: &SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::request_blocks;
     use xfer_bencode::{bytes, encode, int, Value};
 
     /// 构造单文件 info 字典原始字节（piece 哈希用占位，结构合法即可）。
@@ -8543,7 +8684,6 @@ mod tests {
             disp_prev_down: AtomicU64::new(0),
             disp_prev_up: AtomicU64::new(0),
             disp_prev_ms: AtomicU64::new(0),
-            queued: Mutex::new(Vec::new()),
             pipeline: Mutex::new(0),
             last_block_at: Mutex::new(Instant::now()),
             source: PeerSource::Incoming,
@@ -9094,7 +9234,7 @@ mod tests {
         assert_eq!(engine.progress().total, 40_000);
         assert!(!engine.is_done());
 
-        // 模拟一个全量 seed：assign_piece 只应分配覆盖文件 1 的片
+        // 模拟一个全量 seed：Weft assign_blocks 只应租出覆盖文件 1 的片
         // 片布局：0-1→f0；2=f0+f1 边界；3→f1；4=f1+f2 边界；5-7→f2
         let cell = engine
             .register_peer("127.0.0.1:59001".parse().unwrap(), PeerSource::Dht);
@@ -9103,29 +9243,100 @@ mod tests {
             st.have.set_all();
         }
         let mut got = std::collections::HashSet::new();
-        for _ in 0..3 {
-            let p = engine.assign_piece(&cell).expect("应能分配到所需片");
-            assert!((2..=4).contains(&p), "只应分配所选文件的片，实际 {p}");
-            assert!(got.insert(p), "片 {p} 不应重复分配");
+        loop {
+            let leased = engine.assign_blocks(&cell);
+            if leased.is_empty() {
+                break;
+            }
+            for (p, _) in leased {
+                assert!((2..=4).contains(&p), "只应分配所选文件的片，实际 {p}");
+                got.insert(p);
+            }
+            assert!(got.len() <= 3, "不应租出多于 3 个所需片");
         }
-        // 3 个所需片全部分配完毕后无片可分
-        assert!(engine.assign_piece(&cell).is_none());
-        for p in &got {
-            engine.release_piece(&cell, *p);
-        }
+        assert_eq!(got.len(), 3, "应覆盖文件 1 的 3 个片");
+        let _ = engine.release_all_pieces(&cell);
 
         // 热切换：改为选文件 0+2 → 分配范围随之变化，总量回升
         engine.set_selected_files(Some(vec![0, 2]));
         assert_eq!(engine.progress().total, 80_000);
         // 可分配片 = 0,1,2,4,5,6,7（片 3 只属于文件 1，不分配）
         let mut got2 = std::collections::HashSet::new();
-        for _ in 0..7 {
-            let p = engine.assign_piece(&cell).expect("应能分配到所需片");
-            assert_ne!(p, 3, "文件 1 独占片不应再分配");
-            assert!(got2.insert(p));
+        loop {
+            let leased = engine.assign_blocks(&cell);
+            if leased.is_empty() {
+                break;
+            }
+            for (p, _) in leased {
+                assert_ne!(p, 3, "文件 1 独占片不应再分配");
+                got2.insert(p);
+            }
+            assert!(got2.len() <= 7, "不应租出多于 7 个所需片");
         }
-        assert!(engine.assign_piece(&cell).is_none());
+        assert_eq!(got2.len(), 7, "应覆盖所选文件 0+2 的 7 个片");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Weft W1：两个 peer 可以租到**同一片**的不同块（16 KiB 块级租约），
+    /// 这是旧「整片独占」调度做不到的核心行为。用 1 MiB 片 × 4 片，确保不在
+    /// 收尾阈值（剩余 >2 片），走默认 16 块（256 KiB）租约。
+    #[test]
+    fn weft_two_peers_lease_disjoint_blocks_of_same_piece() {
+        use xfer_bencode::parse_info_bytes;
+
+        let dir = std::env::temp_dir().join(format!("xfer-weft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let piece_length = 1024 * 1024u64;
+        let data_len = 4 * piece_length;
+        let mut d = BTreeMap::new();
+        d.insert(b"name".to_vec(), bytes(b"weft-test.bin"));
+        d.insert(b"piece length".to_vec(), int(piece_length as i64));
+        d.insert(b"length".to_vec(), int(data_len as i64));
+        d.insert(b"pieces".to_vec(), bytes(vec![0u8; 4 * 20]));
+        let meta = parse_info_bytes(&encode(&Value::Dict(d))).unwrap();
+        let engine = TorrentEngine::new(
+            meta,
+            TorrentConfig {
+                dir: dir.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = engine.register_peer("127.0.0.1:59101".parse().unwrap(), PeerSource::Dht);
+        let b = engine.register_peer("127.0.0.1:59102".parse().unwrap(), PeerSource::Dht);
+        for c in [&a, &b] {
+            c.state.lock().unwrap().have.set_all();
+        }
+
+        let la = engine.assign_blocks(&a);
+        let lb = engine.assign_blocks(&b);
+        assert_eq!(la.len(), weft::DEFAULT_LEASE_BLOCKS as usize, "A 应拿到 16 块租约");
+        assert_eq!(lb.len(), weft::DEFAULT_LEASE_BLOCKS as usize, "B 应拿到 16 块租约");
+        let pa: HashSet<u32> = la.iter().map(|&(p, _)| p).collect();
+        let pb: HashSet<u32> = lb.iter().map(|&(p, _)| p).collect();
+        assert_eq!(pa, pb, "两个 peer 应能同时租到同一片");
+        let sa: HashSet<u32> = la.iter().map(|&(_, begin)| begin).collect();
+        let sb: HashSet<u32> = lb.iter().map(|&(_, begin)| begin).collect();
+        assert!(sa.is_disjoint(&sb), "同一片的块租约不能重叠: {sa:?} vs {sb:?}");
+        assert!(sa.iter().all(|b| b % BLOCK_SIZE == 0));
+        assert!(sa.iter().max().unwrap() < sb.iter().min().unwrap(), "应依次租出空闲块");
+        assert_eq!(engine.weft.lock().unwrap().lease_count(), 2);
+
+        // A 释放后，它的 16 个块可被第三个 peer 接手；B 的租约不受影响
+        let _ = engine.release_all_pieces(&a);
+        let c = engine.register_peer("127.0.0.1:59103".parse().unwrap(), PeerSource::Dht);
+        c.state.lock().unwrap().have.set_all();
+        let lc = engine.assign_blocks(&c);
+        assert_eq!(lc.len(), weft::DEFAULT_LEASE_BLOCKS as usize);
+        let sc: HashSet<u32> = lc.iter().map(|&(_, begin)| begin).collect();
+        assert!(sc.is_disjoint(&sb));
+        assert!(sc.iter().all(|b| sa.contains(b)), "C 应接手 A 释放的块");
+
+        let _ = engine.release_all_pieces(&b);
+        let _ = engine.release_all_pieces(&c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
