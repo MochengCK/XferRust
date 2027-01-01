@@ -8961,6 +8961,10 @@ fn restore_resume(
         return false;
     };
     // 各文件现有磁盘长度
+    let opened: HashSet<usize> = store.opened_indices().into_iter().collect();
+    if opened.is_empty() {
+        return false;
+    }
     let layout = store.layout();
     let single = layout.is_single_file();
     let base = dir.join(name);
@@ -8983,18 +8987,16 @@ fn restore_resume(
     // 文件被外部替换），整份位图作废、按全量重下处理（宁多下不播坏）。
     #[cfg(unix)]
     {
-        let piece_length = store.layout().piece_length;
-        let last = count.saturating_sub(1);
-        let mut implied = 0u64;
-        for idx in 0..count {
-            if bf[idx as usize / 8] & (0x80u8 >> (idx % 8)) != 0 {
-                implied += if idx == last {
-                    store.piece_len(idx)
-                } else {
-                    piece_length
-                };
-            }
-        }
+        // 只统计已选/已打开文件一侧的字节：跨选/未选文件边界的片，
+        // 未选文件一侧不落盘，按整片长度会虚高 implied 触发误判。
+        let per_file = layout
+            .files_done_bytes(|idx| bf[idx as usize / 8] & (0x80u8 >> (idx % 8)) != 0);
+        let implied: u64 = per_file
+            .iter()
+            .enumerate()
+            .filter(|(fi, _)| opened.contains(fi))
+            .map(|(_, bytes)| *bytes)
+            .sum();
         if implied > 0 {
             let on_disk: u64 = layout
                 .files
@@ -9026,10 +9028,13 @@ fn restore_resume(
         if bf[byte] & mask == 0 {
             continue;
         }
+        // 只要求已选/已打开文件一侧被磁盘长度覆盖：跨选/未选文件边界
+        // 的片，未选文件一侧本来就不创建、不落盘，若要求其覆盖会误清
+        // 该片（表现为暂停后恢复进度退回 99.x%）。
         let covered = layout
             .piece_segments(idx)
             .iter()
-            .all(|&(fi, off, len)| lens[fi] >= off + len);
+            .all(|&(fi, off, len)| !opened.contains(&fi) || lens[fi] >= off + len);
         if covered {
             restored += 1;
         } else {
@@ -10650,6 +10655,50 @@ mod tests {
         assert_eq!(p.files[1].checked_bytes, 6);
         assert_eq!(p.files[1].verified_bytes, 2);
         assert!(p.files[1].exists);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 暂停恢复：只选了跨文件边界的前一个文件时，边界片里属于未选文件
+    /// 的那段本来就不落盘，不能因此把整片清掉（否则进度从 100% 退回 99.x%）。
+    #[test]
+    fn restore_resume_keeps_boundary_piece_with_unselected_file() {
+        let root = std::env::temp_dir().join(format!(
+            "xfer-bt-resume-selected-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("pack")).unwrap();
+        // a=600、b=600、片长 400：片 1 跨 a[400..600]+b[0..200]。
+        // 只选 a 时片 1 属于 a 的最后一片，b 不存在。
+        let layout = PieceLayout::new(
+            400,
+            vec![
+                (vec!["a.bin".into()], 600),
+                (vec!["b.bin".into()], 600),
+            ],
+        )
+        .with_multi_file(true);
+        std::fs::write(root.join("pack/a.bin"), vec![0u8; 600]).unwrap();
+        let ctrl = root.join("resume.xfer");
+        let ih = [7u8; 20];
+        crate::resume::save(&ctrl, &ih, 3, &[0b1100_0000]).unwrap();
+
+        let mut store = PieceStore::open(&root, "pack", layout.clone(), Some(&[0])).unwrap();
+        assert!(restore_resume(&ctrl, &ih, &root, "pack", &mut store));
+        assert_eq!(store.bitfield(), vec![0b1100_0000]);
+        assert_eq!(done_bytes_of(&store, None, Some(&[0])), 600);
+        drop(store);
+
+        // 已选文件被截断：边界片仍必须按覆盖检查清掉。
+        std::fs::write(root.join("pack/a.bin"), vec![0u8; 599]).unwrap();
+        let mut store = PieceStore::open(&root, "pack", layout, Some(&[0])).unwrap();
+        assert!(restore_resume(&ctrl, &ih, &root, "pack", &mut store));
+        assert_eq!(store.bitfield(), vec![0b1000_0000]);
+        drop(store);
 
         std::fs::remove_dir_all(&root).ok();
     }
