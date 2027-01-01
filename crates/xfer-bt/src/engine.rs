@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,6 +47,9 @@ use crate::tracker::{
     announce, announce_via_ipv6, has_global_ipv6_route, AnnounceRequest, AnnounceResponse,
 };
 use crate::weft::{self, WeftLeases};
+use crate::weft_credit::{
+    epoch_index, CreditLedger, PrefixKey, ServeDecision, CAP_CREDIT, CAP_RELAY,
+};
 use crate::weft_relay::{bitset_get, bitset_len, WeftMessage, WeftRelay, UT_WEFT_EXT_ID};
 
 /// 统一 peer 流：明文 TCP 或 MSE 加密流。
@@ -822,6 +825,8 @@ pub struct PeerState {
     pub ut_weft_id: u8,
     /// 本端为对端分配的 ut_weft 扩展消息 ID。
     pub our_ut_weft_id: u8,
+    /// Weft W3：对端 BEP 10 扩展握手宣告的能力位（CAP_RELAY / CAP_CREDIT）。
+    pub peer_weft_caps: u32,
     /// Allowed Fast 集合（对端允许我们快速下载的片索引）。
     pub allowed_fast_set: HashSet<u32>,
     /// 本端已向对端发送的 Allowed Fast 集合。
@@ -1011,6 +1016,9 @@ struct PeerCtx {
     relay_requests: HashMap<(u32, u32), Instant>,
     /// W2：对端各片的已验证块位图（`bas` 缓存）。
     relay_have: HashMap<u32, Vec<u8>>,
+    /// W3：收到 `mr` 后对微块请求的短暂退避截止时刻（避免同 epoch 内
+    /// 无信用被拒后立刻重发形成忙循环；到期后 weft_timer 自动恢复）。
+    weft_micro_backoff_until: Option<Instant>,
 }
 
 impl PeerCtx {
@@ -1292,6 +1300,12 @@ pub struct TorrentEngine {
     /// W2：满片块哈希缓存（片号 → 各 16KiB 块 SHA-256），用于按需生成
     /// `mb` 的 Merkle 证明；片完成/重置/库存淘汰时清理，最多缓存 64 片。
     relay_piece_hashes: Mutex<HashMap<u32, Arc<Vec<[u8; 32]>>>>,
+    /// Weft W3：字节信用微槽开关（实验性，默认关闭；运行时 API 开启）。
+    weft_credit_enabled: AtomicBool,
+    /// W3 双边信用账本（按对端地址隔离，连接级生命周期）。
+    weft_credit: Mutex<CreditLedger>,
+    /// W3：因无信用/starter/公平槽而拒绝的微块请求计数（诊断/测试）。
+    weft_credit_denied: AtomicU64,
     /// 待连接 peer 地址及其来源。
     pending: Mutex<HashMap<SocketAddr, PeerSource>>,
     peers: RwLock<HashMap<SocketAddr, Arc<PeerCell>>>,
@@ -1549,6 +1563,9 @@ impl TorrentEngine {
             weft: Mutex::new(WeftLeases::new()),
             weft_relay: Mutex::new(WeftRelay::default()),
             relay_piece_hashes: Mutex::new(HashMap::new()),
+            weft_credit_enabled: AtomicBool::new(false),
+            weft_credit: Mutex::new(CreditLedger::new()),
+            weft_credit_denied: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -1638,6 +1655,9 @@ impl TorrentEngine {
             weft: Mutex::new(WeftLeases::new()),
             weft_relay: Mutex::new(WeftRelay::default()),
             relay_piece_hashes: Mutex::new(HashMap::new()),
+            weft_credit_enabled: AtomicBool::new(false),
+            weft_credit: Mutex::new(CreditLedger::new()),
+            weft_credit_denied: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             done_bytes: AtomicU64::new(0),
@@ -3401,6 +3421,7 @@ impl TorrentEngine {
                 our_ut_holepunch_id: UT_HOLEPUNCH_EXT_ID,
             ut_weft_id: 0,
             our_ut_weft_id: UT_WEFT_EXT_ID,
+            peer_weft_caps: 0,
                 allowed_fast_set: HashSet::new(),
                 am_allowed_fast_set: HashSet::new(),
                 last_data_transfer: now,
@@ -3455,6 +3476,8 @@ impl TorrentEngine {
             }
         };
         if was_present {
+            // W3 连接级信用：断开即清理该 peer 的余额与未提交 pending。
+            self.weft_credit.lock().unwrap().on_peer_disconnect(*addr);
             let st = cell.state.lock().unwrap();
             tracing::info!(
                 peer = %addr,
@@ -4001,6 +4024,30 @@ impl TorrentEngine {
     /// Weft W2：经 ut_weft 微块路径发出的块数（诊断/测试）。
     pub fn weft_micro_served(&self) -> u64 {
         self.weft_micro_served.load(Ordering::Relaxed)
+    }
+
+    /// 开启/关闭 Weft W3 字节信用微槽（实验特性，默认关闭）。
+    ///
+    /// 需在连接建立（扩展握手）之前设置：开启后本端扩展握手宣告
+    /// `CAP_CREDIT`，仅当对端也宣告 `CAP_CREDIT` 且本端尚未完成下载/处于
+    /// 做种模式时，才会对 ut_weft `mg` 请求执行信用/微槽门控。
+    pub fn set_weft_credit_enabled(&self, enabled: bool) {
+        self.weft_credit_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前是否开启 Weft W3 信用账本。
+    pub fn weft_credit_enabled(&self) -> bool {
+        self.weft_credit_enabled.load(Ordering::Relaxed)
+    }
+
+    /// W3：某对端在本端账本里的可花费信用余额（字节；诊断/测试）。
+    pub fn weft_credit_balance(&self, peer: SocketAddr) -> u64 {
+        self.weft_credit.lock().unwrap().credit_of(peer)
+    }
+
+    /// W3：因无信用/starter/公平槽被拒绝的微块请求数（诊断/测试）。
+    pub fn weft_credit_denied(&self) -> u64 {
+        self.weft_credit_denied.load(Ordering::Relaxed)
     }
 
     /// 本轮运行累计接收字节数（实际收到的 piece 块，字节级实时）。
@@ -5721,6 +5768,14 @@ impl TorrentEngine {
                             if !outcome.accepted {
                                 continue;
                             }
+                            // W3：v1 标准块先记 pending，整片 SHA-1 通过后统一结算。
+                            if self.weft_credit_enabled.load(Ordering::Relaxed) {
+                                self.weft_credit.lock().unwrap().record_pending(
+                                    ctx.cell.addr,
+                                    index,
+                                    blen,
+                                );
+                            }
                             // 累计该 peer 下载量：速度采样（sample_peer_speeds）、
                             // 慢节点淘汰/智能调度都依赖它。
                             ctx.cell.downloaded.fetch_add(blen, Ordering::Relaxed);
@@ -5805,7 +5860,14 @@ impl TorrentEngine {
             b"ut_weft".to_vec(),
             Value::Int(UT_WEFT_EXT_ID as i64),
         );
+        // Weft W3：能力位（RELAY 恒支持；CREDIT 仅在实验开关开启时宣告）。
+        let caps = if self.weft_credit_enabled.load(Ordering::Relaxed) {
+            CAP_RELAY | CAP_CREDIT
+        } else {
+            CAP_RELAY
+        };
         let mut dict = BTreeMap::new();
+        dict.insert(b"weft_caps".to_vec(), Value::Int(caps as i64));
         dict.insert(b"m".to_vec(), Value::Dict(m));
         dict.insert(
             b"v".to_vec(),
@@ -5890,6 +5952,14 @@ impl TorrentEngine {
                             ut_weft_id = st.ut_weft_id,
                             "对端扩展握手完成"
                         );
+                    }
+                    // W3 能力位位于扩展握手顶层（与 "m"/"v"/"p" 同级），
+                    // 不是 "m" 里的扩展名→id 映射。
+                    if let Some(Value::Int(caps)) = d.get(b"weft_caps".as_slice()) {
+                        if *caps >= 0 {
+                            let caps = (*caps as u64).min(u32::MAX as u64) as u32;
+                            cell.state.lock().unwrap().peer_weft_caps = caps;
+                        }
                     }
                 }
             }
@@ -7393,6 +7463,20 @@ impl TorrentEngine {
                 .as_ref()
                 .is_some_and(|store| store.have_piece(index))
         };
+        if self.weft_credit_enabled.load(Ordering::Relaxed) {
+            let mut ledger = self.weft_credit.lock().unwrap();
+            if accepted {
+                let credited = ledger.commit_piece(index);
+                if credited > 0 {
+                    tracing::debug!(piece = index, credited, "W3 v1 片校验通过，结算对端信用");
+                }
+            } else {
+                let dropped = ledger.rollback_piece(index);
+                if dropped > 0 {
+                    tracing::debug!(piece = index, dropped, "W3 v1 片校验失败，回滚 pending 信用");
+                }
+            }
+        }
         if accepted || already_have {
             self.weft.lock().unwrap().finish_piece_ok(index);
             // 片已完成：微块中继库存与证明缓存不再需要（后续 mg 走整片磁盘路径）
@@ -7437,6 +7521,15 @@ impl TorrentEngine {
         };
         let pipeline = *ctx.cell.pipeline.lock().unwrap();
         if ctx.in_flight.len() >= pipeline {
+            return Ok(());
+        }
+        // W3：对端在本 epoch 拒绝过微块请求（无信用/槽位）时短暂退避，
+        // 期间不向它领新租约，避免被拒后立即重发形成忙循环；legacy peer
+        // 不受影响（照旧走标准 request）。
+        let micro_backed_off = ctx
+            .weft_micro_backoff_until
+            .is_some_and(|t| Instant::now() < t);
+        if micro_backed_off && self.weft_credit_active(&ctx.cell) {
             return Ok(());
         }
         // 先清掉已失效的在途键（租约回收/片重置/重复交付），避免占着窗口空转。
@@ -7489,6 +7582,7 @@ impl TorrentEngine {
             // → 用 `mg` 请求微块，响应 `mb` 自带 Merkle 证明，校验后可立即
             // 进入中继库存。否则回退标准 BEP 3 request（旧 peer 完全无感）。
             let use_micro = peer_weft_id != 0
+                && !micro_backed_off
                 && self.v2_piece_hash(piece).is_some()
                 && self.micro_piece_eligible(piece);
             if use_micro {
@@ -7820,6 +7914,41 @@ impl TorrentEngine {
         Ok(())
     }
 
+    /// W3：该连接是否协商启用信用微槽（本端开关开启且对端宣告 CAP_CREDIT）。
+    fn weft_credit_active(&self, cell: &Arc<PeerCell>) -> bool {
+        self.weft_credit_enabled.load(Ordering::Relaxed)
+            && (cell.state.lock().unwrap().peer_weft_caps & CAP_CREDIT) != 0
+    }
+
+    /// W3 门控只作用于仍在下载的 leecher；已完成/做种模式的上传者按
+    /// BitTorrent 惯例自由供块（种子不索取回报，否则新 swarm 无法启动）。
+    fn weft_credit_upload_gated(&self) -> bool {
+        self.weft_credit_enabled.load(Ordering::Relaxed)
+            && !(self.finished.load(Ordering::Relaxed)
+                || self.config.seed_mode
+                || self.is_seeding())
+    }
+
+    /// 本地能否立即提供该微块（用于在扣信用前做廉价可用性检查）。
+    fn weft_micro_block_available(&self, piece: u32, block: u32) -> bool {
+        if self.weft_relay.lock().unwrap().contains(piece, block) {
+            return true;
+        }
+        let Some(piece_blocks) = self.v2_full_piece_blocks(piece) else {
+            return false;
+        };
+        if block >= piece_blocks {
+            return false;
+        }
+        if let Some(hashes) = self.relay_piece_hashes.lock().unwrap().get(&piece) {
+            return (block as usize) < hashes.len();
+        }
+        let guard = self.store.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|store| store.have_piece(piece))
+    }
+
     /// 处理一条 ut_weft 扩展消息（bas / mg / mb / mr）。
     async fn handle_weft_message(
         self: &Arc<Self>,
@@ -7873,6 +8002,12 @@ impl TorrentEngine {
         ctx: &mut PeerCtx,
     ) -> Result<(), String> {
         const MAX_RELAY_INFLIGHT: usize = 8;
+        if ctx
+            .weft_micro_backoff_until
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return Ok(());
+        }
         let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
         if peer_weft_id == 0 || ctx.relay_requests.len() >= MAX_RELAY_INFLIGHT {
             return Ok(());
@@ -7941,7 +8076,36 @@ impl TorrentEngine {
         piece: u32,
         block: u32,
     ) -> Result<(), String> {
-        let payload = if let Some((data, proof)) =
+        let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
+        let available = self.weft_micro_block_available(piece, block);
+        let allowed = if !available {
+            false
+        } else if self.weft_credit_active(&ctx.cell) && self.weft_credit_upload_gated() {
+            let epoch = epoch_index(self.choke_epoch.elapsed().as_millis() as u64);
+            let day = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 86_400)
+                .unwrap_or(0);
+            let prefix = PrefixKey::from_ip(ctx.cell.addr.ip());
+            let decision = self.weft_credit.lock().unwrap().try_serve(
+                ctx.cell.addr,
+                BLOCK_SIZE as u64,
+                epoch,
+                day,
+                prefix,
+            );
+            if decision == ServeDecision::Deny {
+                self.weft_credit_denied.fetch_add(1, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        let payload = if !allowed {
+            WeftMessage::Reject { piece, block }.encode_payload()
+        } else if let Some((data, proof)) =
             self.weft_relay.lock().unwrap().get(piece, block)
         {
             WeftMessage::Block {
@@ -7963,7 +8127,6 @@ impl TorrentEngine {
             self.uploaded_bytes.fetch_add(n, Ordering::Relaxed);
             ctx.cell.uploaded.fetch_add(n, Ordering::Relaxed);
         }
-        let peer_weft_id = ctx.cell.state.lock().unwrap().ut_weft_id;
         stream
             .write_all(&Message::Extended {
                 ext_id: peer_weft_id,
@@ -8141,6 +8304,13 @@ impl TorrentEngine {
             return Ok(());
         }
         self.weft_micro_received.fetch_add(1, Ordering::Relaxed);
+        if self.weft_credit_enabled.load(Ordering::Relaxed) {
+            // W2 微块已通过 Merkle 证明：立即可结算为对端信用。
+            self.weft_credit
+                .lock()
+                .unwrap()
+                .on_verified_upload_from(ctx.cell.addr, blen);
+        }
         ctx.cell.downloaded.fetch_add(blen, Ordering::Relaxed);
         self.received_bytes.fetch_add(blen, Ordering::Relaxed);
         *ctx.cell.last_block_at.lock().unwrap() = now;
@@ -8197,16 +8367,17 @@ impl TorrentEngine {
             changed = true;
         }
         if ctx.relay_requests.remove(&(piece, block)).is_some() {
-            // 对端拒绝该微块请求：把该位从本地 BAS 缓存清掉，避免重复请求。
-            if let Some(bits) = ctx.relay_have.get_mut(&piece) {
-                let i = (block / 8) as usize;
-                if i < bits.len() {
-                    bits[i] &= !(1 << (7 - (block % 8)));
-                }
-            }
             changed = true;
         }
         if changed {
+            // W3：`mr` 可能只是本 epoch 信用/槽位不足。保留 BAS 位图，
+            // 退避到下一个微 epoch 再重试（避免当前 200ms 定时器忙循环）。
+            // 只在双方走 W3 信用平面时退避；未启用 W3 的 W2 对端保持
+            // 原有「拒绝即立刻重试/回退」行为，不改变默认路径时延。
+            if self.weft_credit_active(&ctx.cell) {
+                ctx.weft_micro_backoff_until =
+                    Some(Instant::now() + Duration::from_millis(950));
+            }
             let pipeline = *ctx.cell.pipeline.lock().unwrap();
             if !ctx.cell.state.lock().unwrap().choked
                 && refill_due(ctx.in_flight.len(), pipeline)
@@ -8872,6 +9043,7 @@ impl PeerCtx {
             block_buf: HashMap::new(),
             buffered: HashSet::new(),
             weft_inflight: HashSet::new(),
+            weft_micro_backoff_until: None,
             relay_requests: HashMap::new(),
             relay_have: HashMap::new(),
             stale_count: 0,
@@ -9721,6 +9893,7 @@ mod tests {
             our_ut_holepunch_id: UT_HOLEPUNCH_EXT_ID,
             ut_weft_id: 0,
             our_ut_weft_id: 0,
+            peer_weft_caps: 0,
             allowed_fast_set: HashSet::new(),
             am_allowed_fast_set: HashSet::new(),
             last_data_transfer: now,
@@ -10068,6 +10241,7 @@ mod tests {
             our_ut_holepunch_id: 0,
             ut_weft_id: 0,
             our_ut_weft_id: 0,
+            peer_weft_caps: 0,
             allowed_fast_set: HashSet::new(),
             am_allowed_fast_set: HashSet::new(),
             last_data_transfer: now,

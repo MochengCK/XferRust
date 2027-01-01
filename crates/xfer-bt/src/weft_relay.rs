@@ -188,6 +188,11 @@ impl WeftRelay {
         is_new
     }
 
+    /// 是否已有该块的已验证库存（不克隆数据，供热路径前置检查）。
+    pub fn contains(&self, piece: u32, block: u32) -> bool {
+        self.blocks.contains_key(&(piece, block))
+    }
+
     /// 取已验证微块（数据, 证明）。
     pub fn get(&self, piece: u32, block: u32) -> Option<(Vec<u8>, Vec<u8>)> {
         self.blocks.get(&(piece, block)).cloned()

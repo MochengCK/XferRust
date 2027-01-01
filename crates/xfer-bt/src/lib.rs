@@ -17,6 +17,7 @@ pub mod resume;
 pub mod scheduler;
 pub mod tracker;
 pub mod weft;
+pub mod weft_credit;
 pub mod weft_relay;
 
 pub use antileech::{AntiLeechSnapshot, ClientRule, ClientRuleTarget, IpSet};

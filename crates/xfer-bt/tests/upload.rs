@@ -1,7 +1,7 @@
 //! 上传统计与上传限速端到端：seed 引擎（TorrentEngine seed 模式）
 //! 向 leech 引擎供块，验证 `uploaded()` 计数与 `upload_limit` 限速。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -17,8 +17,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use xfer_bencode::{
-    block_hash, block_proof, bytes, dict, encode, encode_hashes, int, merkle_root,
-    merkle_root_padded, parse_torrent, TorrentMeta, Value, V2_BLOCK_SIZE,
+    block_hash, block_proof, bytes, decode_hashes, dict, encode, encode_hashes, int,
+    merkle_root, merkle_root_padded, parse_torrent, verify_block_proof, TorrentMeta, Value,
+    V2_BLOCK_SIZE,
 };
 use xfer_bt::message::{encode_handshake, Message, PeerReader};
 use xfer_bt::weft_relay::WeftMessage;
@@ -793,5 +794,327 @@ async fn weft_w2_external_relay_via_bas_rejects_tampered_block_and_retries() {
         "首个被篡改的 mb 拒收后必须重发 mg 重试（实际请求数 {}）",
         reqs.load(Ordering::SeqCst)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+enum RawWeftReply {
+    Block { data: Vec<u8>, proof: Vec<u8> },
+    Reject,
+}
+
+/// 向引擎发送一条 ut_weft `mg` 请求，并等待同一 (piece, block) 的 `mb`/`mr`。
+/// 等待期间引擎自身发来的 `mg`（只应为 piece 1 的请求）收进 `pending_p1`，
+/// 便于测试随后再统一回复，避免引擎提前完成。
+async fn w3_send_mg_and_wait(
+    reader: &mut PeerReader,
+    stream: &mut tokio::net::TcpStream,
+    piece: u32,
+    block: u32,
+    pending_p1: &mut Vec<(u32, u32)>,
+) -> RawWeftReply {
+    let payload = WeftMessage::Get { piece, block }.encode_payload();
+    stream
+        .write_all(&Message::Extended { ext_id: 4, payload }.encode())
+        .await
+        .unwrap();
+    loop {
+        let msg = tokio::time::timeout(
+            Duration::from_secs(5),
+            reader.read_message(stream),
+        )
+        .await
+        .expect("等待引擎 ut_weft 响应超时")
+        .expect("读取引擎消息失败");
+        let Some(msg) = msg else {
+            panic!("引擎在响应期间关闭连接");
+        };
+        let Message::Extended { ext_id: 4, payload } = msg else {
+            continue;
+        };
+        let Some(m) = WeftMessage::decode_payload(&payload) else {
+            continue;
+        };
+        match m {
+            WeftMessage::Get {
+                piece: p,
+                block: b,
+            } => {
+                if p == 1 {
+                    pending_p1.push((p, b));
+                }
+            }
+            WeftMessage::Block {
+                piece: p,
+                block: b,
+                data,
+                proof,
+            } if p == piece && b == block => return RawWeftReply::Block { data, proof },
+            WeftMessage::Reject {
+                piece: p,
+                block: b,
+            } if p == piece && b == block => return RawWeftReply::Reject,
+            _ => {}
+        }
+    }
+}
+
+/// 从源数据切出一个带 Merkle 证明的 ut_weft `mb`（仅整片 16 KiB 块）。
+async fn w3_send_mb(
+    stream: &mut tokio::net::TcpStream,
+    data: &[u8],
+    piece_len: usize,
+    piece: u32,
+    block: u32,
+) {
+    let piece_start = piece as usize * piece_len;
+    let off = piece_start + block as usize * V2_BLOCK_SIZE;
+    let blk = data[off..off + V2_BLOCK_SIZE].to_vec();
+    let leaves: Vec<[u8; 32]> = data[piece_start..piece_start + piece_len]
+        .chunks(V2_BLOCK_SIZE)
+        .map(block_hash)
+        .collect();
+    let proof = block_proof(&leaves, block as usize).unwrap();
+    let payload = WeftMessage::Block {
+        piece,
+        block,
+        data: blk,
+        proof: encode_hashes(&proof),
+    }
+    .encode_payload();
+    stream
+        .write_all(&Message::Extended { ext_id: 4, payload }.encode())
+        .await
+        .unwrap();
+}
+
+/// Weft W3 端到端：非做种 leecher 引擎开启信用微槽后，对零信用对端只给
+/// starter（首块）+ 公平槽（本 epoch 一块），随后拒绝；当对端上传一个通过
+/// Merkle 证明的块后，余额 +16 KiB，下一次 `mg` 立刻走信用授权成功。
+///
+/// 构造方式：预先在磁盘放好已校验的 piece 0（另有缺失的 piece 1 使引擎
+/// 保持未完成状态），裸 peer 不先上传任何数据，先通过 ut_weft 向引擎要
+/// piece 0 的块；之后才回一个 piece 1 的 `mb` 挣信用。
+#[tokio::test]
+async fn weft_w3_credit_gates_micro_uploads_then_serves_after_verified_upload() {
+    let piece_len = 64 * 1024usize;
+    let blocks_per_piece = piece_len / V2_BLOCK_SIZE;
+    let data: Vec<u8> = (0..(2 * piece_len))
+        .map(|i| (i.wrapping_mul(89) % 251) as u8)
+        .collect();
+    let (taddr, tracker_ref) = start_tracker().await;
+    let tracker_url = format!("http://{taddr}/announce");
+    let tb = make_hybrid_torrent_bytes("data.bin", &data, piece_len, &tracker_url);
+    let meta = parse_torrent(&tb).unwrap();
+    assert_eq!(meta.v2.as_ref().map(|v| v.mapped_piece_count()), Some(2));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_peer_addr = listener.local_addr().unwrap();
+    *tracker_ref.write().unwrap() = Some(raw_peer_addr);
+
+    // 预置 piece 0（已校验），piece 1 置零（缺失）：引擎启动后本地已有片 0
+    // 但尚未完成，因此不会走“做种者免信用”分支。
+    let dir = std::env::temp_dir().join(format!("xfer-bt-w3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut pre = vec![0u8; data.len()];
+    pre[..piece_len].copy_from_slice(&data[..piece_len]);
+    std::fs::write(dir.join("data.bin"), &pre).unwrap();
+
+    let cfg = make_config(
+        &meta,
+        &dir,
+        2,
+        0,
+        false,
+        xfer_bt::EncryptionMode::PlaintextOnly,
+        xfer_bt::BtProtocol::TcpOnly,
+    );
+    let leech = TorrentEngine::new(meta.clone(), cfg).unwrap();
+    leech.set_weft_credit_enabled(true);
+    assert!(leech.weft_credit_enabled());
+    let run_handle = tokio::spawn({
+        let e = leech.clone();
+        async move { e.run(CancellationToken::new()).await }
+    });
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("等待引擎连接裸 peer 超时")
+        .unwrap();
+    let mut reader = PeerReader::new();
+    let hs = loop {
+        match reader.read_handshake(&mut stream).await.unwrap() {
+            Some(h) => break h,
+            None => continue,
+        }
+    };
+    assert_eq!(hs.info_hash, InfoHash::from_bytes(&meta.info_hash));
+    stream
+        .write_all(&encode_handshake(
+            &hs.info_hash,
+            &PeerId::azureus_prefix(&[88u8; 12]),
+        ))
+        .await
+        .unwrap();
+    // ut_weft=4 + W3 CAP_RELAY|CAP_CREDIT = 3。
+    let ext_payload = encode(&Value::Dict(BTreeMap::from([
+        (
+            b"m".to_vec(),
+            Value::Dict(BTreeMap::from([(b"ut_weft".to_vec(), Value::Int(4))])),
+        ),
+        (b"weft_caps".to_vec(), Value::Int(3)),
+    ])));
+    stream
+        .write_all(
+            &Message::Extended {
+                ext_id: 0,
+                payload: ext_payload,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+    // 声称两片都有（实际只主动供 piece 1），并 unchoke 让引擎发 mg。
+    stream
+        .write_all(&Message::Bitfield(vec![0xC0]).encode())
+        .await
+        .unwrap();
+    stream.write_all(&Message::Unchoke.encode()).await.unwrap();
+
+    // 等引擎对 piece 1 发来第一个 mg，说明扩展握手完成且引擎在等我供块。
+    let mut pending_p1: Vec<(u32, u32)> = Vec::new();
+    loop {
+        let msg = tokio::time::timeout(
+            Duration::from_secs(10),
+            reader.read_message(&mut stream),
+        )
+        .await
+        .expect("等待引擎 mg(piece 1) 超时")
+        .unwrap()
+        .expect("连接提前关闭");
+        if let Message::Extended { ext_id: 4, payload } = msg {
+            if let Some(WeftMessage::Get { piece, block }) =
+                WeftMessage::decode_payload(&payload)
+            {
+                if piece == 1 {
+                    pending_p1.push((piece, block));
+                    break;
+                }
+            }
+        }
+    }
+
+    // ① 零信用阶段：连续向引擎要 piece 0 的微块，直到第一次被拒。
+    //    （不依赖具体 epoch 边界：starter+fair 每 epoch 最多 2 块，连发必很快见 mr。）
+    let piece0_leaves: Vec<[u8; 32]> = data[..piece_len]
+        .chunks(V2_BLOCK_SIZE)
+        .map(block_hash)
+        .collect();
+    let piece0_root = merkle_root(&piece0_leaves).unwrap();
+    let mut served_zero_credit = 0usize;
+    let mut saw_reject = false;
+    for round in 0..8u32 {
+        let block = round % blocks_per_piece as u32;
+        match w3_send_mg_and_wait(&mut reader, &mut stream, 0, block, &mut pending_p1).await {
+            RawWeftReply::Block { data: blk, proof } => {
+                let proof = decode_hashes(&proof).unwrap();
+                assert!(
+                    verify_block_proof(&blk, block, piece0_root, &proof),
+                    "引擎下发的微块必须带有效 Merkle 证明"
+                );
+                served_zero_credit += 1;
+            }
+            RawWeftReply::Reject => {
+                saw_reject = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        served_zero_credit >= 2,
+        "零信用对端应至少拿到 starter+公平槽两块（实际 {served_zero_credit}）"
+    );
+    assert!(saw_reject, "同 epoch 超额请求必须被 W3 拒绝（mr）");
+    assert!(
+        leech.weft_credit_denied() >= 1,
+        "引擎应记录至少一次信用拒绝"
+    );
+    assert_eq!(leech.weft_credit_balance(raw_peer_addr), 0);
+
+    // ② 让裸 peer 上传一个 piece 1 的已验证微块 → 引擎应记入 16 KiB 信用。
+    let (up_piece, up_block) = pending_p1
+        .first()
+        .copied()
+        .expect("引擎应已请求至少一个 piece 1 块");
+    w3_send_mb(&mut stream, &data, piece_len, up_piece, up_block).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while leech.weft_micro_received() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "引擎未验收裸 peer 上传的微块"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        leech.weft_credit_balance(raw_peer_addr),
+        V2_BLOCK_SIZE as u64,
+        "对端上传一个验证通过的微块后应获得 16 KiB 可花费信用"
+    );
+    pending_p1.retain(|&(p, b)| !(p == up_piece && b == up_block));
+
+    // ③ 同一 epoch 内再次请求 piece 0：starter/fair 仍已耗尽，但现在有信用，
+    //    必须立刻获得 Block（并扣回信用）。
+    match w3_send_mg_and_wait(&mut reader, &mut stream, 0, 0, &mut pending_p1).await {
+        RawWeftReply::Block { data: blk, proof } => {
+            let proof = decode_hashes(&proof).unwrap();
+            assert!(verify_block_proof(&blk, 0, piece0_root, &proof));
+        }
+        RawWeftReply::Reject => panic!("有 16 KiB 信用后应通过信用授权，而不是被拒"),
+    }
+    assert_eq!(
+        leech.weft_credit_balance(raw_peer_addr),
+        0,
+        "服务一块后应扣光这 16 KiB 信用"
+    );
+
+    // ④ 补齐引擎尚缺的 piece 1 块，让引擎完成下载并校验全文件。
+    let mut sent_p1: HashSet<(u32, u32)> = HashSet::new();
+    sent_p1.insert((up_piece, up_block));
+    let mut to_send = pending_p1.clone();
+    pending_p1.clear();
+    for (p, b) in to_send.drain(..) {
+        if p == 1 && sent_p1.insert((p, b)) {
+            w3_send_mb(&mut stream, &data, piece_len, p, b).await;
+        }
+    }
+    loop {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            reader.read_message(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(Some(Message::Have(idx)))) if idx == 1 => break,
+            Ok(Ok(Some(Message::Extended { ext_id: 4, payload }))) => {
+                if let Some(WeftMessage::Get { piece, block }) =
+                    WeftMessage::decode_payload(&payload)
+                {
+                    if piece == 1 && sent_p1.insert((piece, block)) {
+                        w3_send_mb(&mut stream, &data, piece_len, piece, block).await;
+                    }
+                }
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+
+    let result = tokio::time::timeout(Duration::from_secs(15), run_handle)
+        .await
+        .expect("W3 引擎下载超时")
+        .expect("W3 引擎任务 panic");
+    result.expect("W3 引擎下载失败");
+    let out = std::fs::read(dir.join("data.bin")).unwrap();
+    assert_eq!(out, data, "W3 测试最终文件必须逐字节一致");
     let _ = std::fs::remove_dir_all(&dir);
 }
